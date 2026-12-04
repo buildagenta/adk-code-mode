@@ -14,6 +14,7 @@ from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactServ
 from google.adk.plugins.plugin_manager import PluginManager
 from google.adk.sessions.session import Session
 from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.base_toolset import BaseToolset
 from google.adk.tools.mcp_tool.mcp_tool import McpTool
 from google.genai import types as genai_types
 from mcp.types import Tool as McpToolSpec
@@ -21,7 +22,7 @@ from mcp.types import Tool as McpToolSpec
 from adk_code_mode.tool_failures import HTTPStatusError
 from adk_code_mode.tool_result_artifacts import ToolResultArtifactTool
 from adk_code_mode.tools import namespacing
-from adk_code_mode.tools.dispatcher import Dispatcher
+from adk_code_mode.tools.dispatcher import Dispatcher, ToolCall
 from adk_code_mode.tools.normaliser import ResolvedTool
 from tests._rest_tool import VALIDATION_ERROR, rest_tool
 
@@ -456,3 +457,99 @@ async def test_mcp_tool_without_output_schema_returns_the_whole_result() -> None
     d = Dispatcher(invocation_context=_make_ctx(), registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("lookup", {})
     assert result.value == _MCP_RESULT
+
+
+class _SlackToolset(BaseToolset):
+    name = "slack"
+
+    async def get_tools(self, readonly_context: Any = None) -> list[BaseTool]:
+        return []
+
+
+def _recorder() -> tuple[list[ToolCall], Any]:
+    calls: list[ToolCall] = []
+
+    async def on_tool_call(invocation_context: Any, call: ToolCall) -> None:
+        calls.append(call)
+
+    return calls, on_tool_call
+
+
+async def test_on_tool_call_hears_a_call_by_its_dotted_path() -> None:
+    ns = namespacing.build([ResolvedTool(tool=_EchoTool(), toolset=_SlackToolset())])
+    calls, on_tool_call = _recorder()
+    d = Dispatcher(
+        invocation_context=_make_ctx(),  # type: ignore[arg-type]
+        registry=namespacing.Registry(ns),
+        execution_id="e1",
+        on_tool_call=on_tool_call,
+    )
+    await d.dispatch("slack.echo", {"x": 1})
+    assert len(calls) == 1
+    call = calls[0]
+    assert (call.execution_id, call.path, call.ok, call.error_type) == (
+        "e1",
+        "slack.echo",
+        True,
+        None,
+    )
+    assert call.duration_seconds >= 0
+
+
+async def test_on_tool_call_hears_an_unknown_tool_by_its_name() -> None:
+    calls, on_tool_call = _recorder()
+    d = Dispatcher(
+        invocation_context=_make_ctx(),  # type: ignore[arg-type]
+        registry=_registry(_EchoTool()),
+        execution_id="e1",
+        on_tool_call=on_tool_call,
+    )
+    await d.dispatch("slack.missing", {})
+    assert [(c.path, c.ok, c.error_type) for c in calls] == [
+        ("slack.missing", False, "ToolNotFound")
+    ]
+
+
+async def test_on_tool_call_hears_an_http_error_with_its_status_and_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tool = await rest_tool(monkeypatch, 400, VALIDATION_ERROR)
+    calls, on_tool_call = _recorder()
+    d = Dispatcher(
+        invocation_context=_make_ctx(),  # type: ignore[arg-type]
+        registry=_registry(tool),
+        execution_id="e1",
+        on_tool_call=on_tool_call,
+    )
+    await d.dispatch(tool.name, {"name": "Weekend dinner"})
+    assert [(c.ok, c.error_type, c.status_code, c.body) for c in calls] == [
+        (False, "HTTPStatusError", 400, VALIDATION_ERROR)
+    ]
+
+
+async def test_on_tool_call_hears_a_timeout() -> None:
+    calls, on_tool_call = _recorder()
+    d = Dispatcher(
+        invocation_context=_make_ctx(),  # type: ignore[arg-type]
+        registry=_registry(_SleepTool()),
+        execution_id="e1",
+        on_tool_call=on_tool_call,
+    )
+    await d.dispatch("sleepy", {"delay": 0.5}, timeout=0.05)
+    assert [(c.ok, c.error_type) for c in calls] == [(False, "TimeoutError")]
+    assert calls[0].duration_seconds >= 0.05
+
+
+async def test_on_tool_call_errors_dont_break_the_call() -> None:
+    async def on_tool_call(invocation_context: Any, call: ToolCall) -> None:
+        raise RuntimeError("hook failed")
+
+    d = Dispatcher(
+        invocation_context=_make_ctx(),  # type: ignore[arg-type]
+        registry=_registry(_EchoTool()),
+        execution_id="e1",
+        on_tool_call=on_tool_call,
+    )
+    result = await d.dispatch("echo", {"x": 1})
+    assert result.ok is True
+    assert result.value == {"echoed": {"x": 1}}

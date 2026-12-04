@@ -239,6 +239,19 @@ async def on_saved(invocation_context, delta):
 ExecuteCodeTool(tools=..., backend=..., on_artifacts_saved=on_saved)
 ```
 
+To record the tool calls the code makes, pass `on_tool_call`. It hears each call once it has its result, including calls to unknown tools, timeouts and failures:
+
+```python
+async def on_call(invocation_context, call):
+    # call.execution_id is the execute_code call's id, call.path the tool's dotted
+    # path (e.g. "slack.send_message"), plus call.ok and call.duration_seconds.
+    # A failure also has call.error_type and call.error_message, and an HTTP error
+    # call.status_code and call.body.
+    ...
+
+ExecuteCodeTool(tools=..., backend=..., on_tool_call=on_call)
+```
+
 ### Tool results as artifacts
 
 By default (`save_tool_results_as_artifacts=True`) every non-artifact tool is wrapped so its return value is saved as a session artifact tagged `code_mode.tool_result = "true"`. This lets a host forward tool outputs to the user (read the marker in `on_artifacts_saved`) and lets a later turn reload a result with `load_artifact`. The code always gets the full result.

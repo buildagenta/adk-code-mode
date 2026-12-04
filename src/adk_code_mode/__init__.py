@@ -9,6 +9,7 @@ from adk_code_mode.runtime import (
     UnsafeLocalDockerBackend,
 )
 from adk_code_mode.tool import ArtifactsSavedCallback, ExecuteCodeTool
+from adk_code_mode.tools.dispatcher import ToolCall, ToolCallCallback
 from adk_code_mode.tool_result_artifacts import (
     TOOL_RESULT_DESCRIPTION_KEY,
     TOOL_RESULT_FILENAME_KEY,
@@ -28,6 +29,8 @@ __all__ = [
     "TOOL_RESULT_FILENAME_KEY",
     "TOOL_RESULT_METADATA_KEY",
     "TOOL_RESULT_NAME_KEY",
+    "ToolCall",
+    "ToolCallCallback",
     "ToolResultArtifactTool",
     "UnsafeLocalDockerBackend",
     "__version__",

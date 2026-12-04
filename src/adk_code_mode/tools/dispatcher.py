@@ -17,6 +17,8 @@ Call sequence matches ADK's own flow:
    ``agent.canonical_on_tool_error_callbacks``. If no replacement, re-raise.
 5. ``plugin_manager.run_after_tool_callback``
 6. ``agent.canonical_after_tool_callbacks`` (first non-``None`` replaces result)
+
+Once a call has its result, an ``on_tool_call`` hook hears how it went.
 """
 
 from __future__ import annotations
@@ -24,6 +26,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import logging
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,6 +41,8 @@ from google.genai import types as genai_types
 from adk_code_mode.tool_failures import HTTPStatusError, raise_for_failed_result
 from adk_code_mode.tool_result_artifacts import ToolResultArtifactTool
 from adk_code_mode.tools.namespacing import Registry
+
+logger = logging.getLogger("adk_code_mode.dispatcher")
 
 
 def _deep_merge_dicts(d1: dict[str, Any], d2: dict[str, Any]) -> dict[str, Any]:
@@ -60,6 +67,26 @@ class DispatchResult:
     body: Any = None
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    """How one tool call from an ``execute_code`` block went, without its result."""
+
+    execution_id: str
+    """The ``execute_code`` call's function call id, or the session id without one."""
+    path: str
+    """The tool's dotted path in the sandbox, e.g. ``"slack.send_message"``, or the
+    name an unknown tool was called by."""
+    ok: bool
+    duration_seconds: float
+    error_type: str | None = None
+    error_message: str | None = None
+    status_code: int | None = None
+    body: Any = None
+
+
+ToolCallCallback = Callable[[InvocationContext, ToolCall], Awaitable[None]]
+
+
 class UnsupportedToolActionError(RuntimeError):
     """Raised when a tool requests ADK actions code mode cannot surface."""
 
@@ -74,12 +101,14 @@ class Dispatcher:
         registry: Registry,
         execution_id: str,
         per_tool_timeout_seconds: float | None = None,
+        on_tool_call: ToolCallCallback | None = None,
     ) -> None:
         self._ctx = invocation_context
         self._registry = registry
         self._execution_id = execution_id
         self._counter = 0
         self._per_tool_timeout = per_tool_timeout_seconds
+        self._on_tool_call = on_tool_call
         self._merge_lock = asyncio.Lock()
         self._artifact_delta: dict[str, int] = {}
 
@@ -120,13 +149,43 @@ class Dispatcher:
     async def dispatch(
         self, name: str, args: dict[str, Any], timeout: float | None = None
     ) -> DispatchResult:
-        """Resolve and run one tool call. Never raises."""
+        """Resolve and run one tool call, then report it to ``on_tool_call``. Never raises.
+
+        A call cancelled along with its block isn't reported.
+        """
+        started = time.monotonic()
         try:
             nt = self._registry.resolve_call(name)
         except KeyError as exc:
-            return DispatchResult(ok=False, error_type="ToolNotFound", error_message=str(exc))
+            result = DispatchResult(ok=False, error_type="ToolNotFound", error_message=str(exc))
+            path = name
+        else:
+            result = await self._run(nt.resolved.tool, args, timeout)
+            path = nt.dotted_path
+        await self._report(path, result, time.monotonic() - started)
+        return result
 
-        tool = nt.resolved.tool
+    async def _report(self, path: str, result: DispatchResult, duration_seconds: float) -> None:
+        if self._on_tool_call is None:
+            return
+        call = ToolCall(
+            execution_id=self._execution_id,
+            path=path,
+            ok=result.ok,
+            duration_seconds=duration_seconds,
+            error_type=result.error_type,
+            error_message=result.error_message,
+            status_code=result.status_code,
+            body=result.body,
+        )
+        try:
+            await self._on_tool_call(self._ctx, call)
+        except Exception:
+            logger.exception("on_tool_call hook raised; ignoring")
+
+    async def _run(
+        self, tool: BaseTool, args: dict[str, Any], timeout: float | None
+    ) -> DispatchResult:
         call_args = copy.deepcopy(args)
         # Clamp, don't override: the per-call wire timeout is attacker-controllable
         # (sandbox code can call _rpc_client.call directly with any value), so the

@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.0](https://github.com/buildagenta/adk-code-mode/compare/adk-code-mode-v2.2.0...adk-code-mode-v2.3.0) (2026-12-04)
+
+
+### Features
+
+* add ExecuteCodeTool.close() to release turns that ended early ([#36](https://github.com/buildagenta/adk-code-mode/issues/36)) ([4ff3f12](https://github.com/buildagenta/adk-code-mode/commit/4ff3f12938c85865c24824d27ece9a75c2d50183))
+
 ## [2.2.0](https://github.com/buildagenta/adk-code-mode/compare/adk-code-mode-v2.1.0...adk-code-mode-v2.2.0) (2026-11-16)
 
 

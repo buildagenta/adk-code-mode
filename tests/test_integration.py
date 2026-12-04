@@ -25,6 +25,7 @@ from google.adk.tools.base_toolset import BaseToolset
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types as genai_types
 
+from adk_code_mode import tool as _tool_module
 from adk_code_mode.runtime.base import SandboxConnectionError, SandboxResult, SandboxSession
 from adk_code_mode.runtime.protocol import PROTOCOL_VERSION, DoneFrame, Frame, ReadyFrame
 from adk_code_mode.tool import (
@@ -744,6 +745,51 @@ async def test_release_invocation_closes_the_turn_session() -> None:
     await tool.release_invocation("inv-release")
     assert "inv-release" not in tool._turns
     assert turn.session._closed is True  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_close_closes_every_unreleased_turn_session() -> None:
+    tool = ExecuteCodeTool(tools=[], backend=FakeRuntime(), max_output_chars=10_000)
+
+    await _run(tool, _fresh_ctx("s-close-a", "inv-close-a"), "print('a')\n", call_id="a1")
+    await _run(tool, _fresh_ctx("s-close-b", "inv-close-b"), "print('b')\n", call_id="b1")
+    turns = list(tool._turns.values())
+
+    await tool.close()
+
+    assert tool._turns == {}
+    assert all(turn.session._closed for turn in turns)  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_close_during_idle_reap_still_closes_reaped_turns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_tool_module, "_REAPER_MAX_POLL_SECONDS", 0.01)
+    tool = ExecuteCodeTool(tools=[], backend=FakeRuntime(), max_output_chars=10_000)
+    await _run(tool, _fresh_ctx("s-race-a", "inv-race-a"), "print('a')\n", call_id="a1")
+    await _run(tool, _fresh_ctx("s-race-b", "inv-race-b"), "print('b')\n", call_id="b1")
+    first, second = tool._turns.values()
+    reaping, release = asyncio.Event(), asyncio.Event()
+    close_first = first.session.close
+
+    async def held_close() -> None:
+        reaping.set()
+        await release.wait()
+        await close_first()
+
+    first.session.close = held_close  # type: ignore[method-assign]
+    first.last_used = second.last_used = time.monotonic() - 1_000.0
+    await asyncio.wait_for(reaping.wait(), timeout=5)
+
+    await tool.close()
+    release.set()
+
+    async def both_closed() -> None:
+        while not (first.session._closed and second.session._closed):  # type: ignore[attr-defined]
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(both_closed(), timeout=5)
 
 
 @pytest.mark.asyncio

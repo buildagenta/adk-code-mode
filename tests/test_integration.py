@@ -28,6 +28,7 @@ from google.genai import types as genai_types
 from adk_code_mode import tool as _tool_module
 from adk_code_mode.runtime.base import SandboxConnectionError, SandboxResult, SandboxSession
 from adk_code_mode.runtime.protocol import PROTOCOL_VERSION, DoneFrame, Frame, ReadyFrame
+from adk_code_mode import ToolCall
 from adk_code_mode.tool import (
     DEFAULT_TIMEOUT_SECONDS,
     ExecuteCodeTool,
@@ -176,6 +177,33 @@ async def test_sandbox_echoes_and_runs_tool() -> None:
     result = await _run(tool, ctx, code, call_id="run-1")
     assert "ECHO: {'echoed': 'hello from sandbox'}" in result["stdout"]
     assert result["stderr"].strip() == ""
+
+
+@pytest.mark.asyncio
+async def test_on_tool_call_hears_the_calls_a_block_makes() -> None:
+    session = Session(
+        id="s1", app_name="test-app", user_id="u1", state={}, events=[], last_update_time=0.0
+    )
+    ctx = _make_invocation_context(InMemoryArtifactService(), session)
+    calls: list[ToolCall] = []
+
+    async def on_tool_call(invocation_context: InvocationContext, call: ToolCall) -> None:
+        assert invocation_context is ctx
+        calls.append(call)
+
+    tool = ExecuteCodeTool(
+        tools=[_EchoTool()],
+        backend=FakeRuntime(),
+        save_tool_results_as_artifacts=False,
+        on_tool_call=on_tool_call,
+    )
+    code = "from tools import echo\necho(message='one')\necho(message='two')\n"
+
+    await _run(tool, ctx, code, call_id="run-1")
+    assert [(c.execution_id, c.path, c.ok) for c in calls] == [
+        ("run-1", "echo", True),
+        ("run-1", "echo", True),
+    ]
 
 
 @pytest.mark.asyncio

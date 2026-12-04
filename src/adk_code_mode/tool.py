@@ -64,7 +64,7 @@ from adk_code_mode.runtime.protocol import (
 )
 from adk_code_mode.tool_result_artifacts import ToolResultArtifactTool
 from adk_code_mode.tools import namespacing, normaliser, stubs
-from adk_code_mode.tools.dispatcher import DispatchResult, Dispatcher
+from adk_code_mode.tools.dispatcher import DispatchResult, Dispatcher, ToolCallCallback
 from adk_code_mode.workspace.files import hash_file, walk_workspace
 
 if TYPE_CHECKING:
@@ -232,6 +232,7 @@ class ExecuteCodeTool(BaseTool):
         per_tool_timeout_seconds: float | None = None,
         session_idle_timeout_seconds: float = 600,
         on_artifacts_saved: ArtifactsSavedCallback | None = None,
+        on_tool_call: ToolCallCallback | None = None,
     ) -> None:
         """Initializes the ExecuteCodeTool.
 
@@ -287,6 +288,13 @@ class ExecuteCodeTool(BaseTool):
             produced new artifact versions. Receives the live
             ``InvocationContext`` and a ``{filename: version}`` dict. Hook
             errors are logged and swallowed — they must not break execution.
+          on_tool_call: Optional async callback fired once each tool call made
+            from the sandbox has its result. Receives the live
+            ``InvocationContext`` and a ``ToolCall``: the ``execute_code`` call's
+            id, the tool's dotted path, whether it succeeded, how long it took,
+            and for a failure its error type, message, and any HTTP status and
+            body. Not the result itself. A call cancelled along with its block
+            isn't reported. Hook errors are logged and swallowed.
         """
         super().__init__(
             name="execute_code",
@@ -326,6 +334,7 @@ class ExecuteCodeTool(BaseTool):
         self._per_tool_timeout_seconds = per_tool_timeout_seconds
         self._session_idle_timeout_seconds = session_idle_timeout_seconds
         self._on_artifacts_saved = on_artifacts_saved
+        self._on_tool_call = on_tool_call
 
         self._resolved_tools: _WeakContextCache[tuple[str, list[namespacing.NamespacedTool]]] = (
             _WeakContextCache()
@@ -582,6 +591,7 @@ class ExecuteCodeTool(BaseTool):
             registry=turn.prepared.registry,
             execution_id=execution_id,
             per_tool_timeout_seconds=self._per_tool_timeout_seconds,
+            on_tool_call=self._on_tool_call,
         )
         stop = asyncio.Event()
         block = asyncio.create_task(

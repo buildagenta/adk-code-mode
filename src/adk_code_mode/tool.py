@@ -490,9 +490,8 @@ class ExecuteCodeTool(BaseTool):
         ``release_invocation`` never runs for that turn. Call this once nothing is
         using the tool, e.g. when tearing down a request-scoped agent.
         """
-        if self._reaper_task is not None:
-            self._reaper_task.cancel()
-            self._reaper_task = None
+        # Don't cancel the reaper: it may be mid-way through closing turns it has
+        # already taken from ``_turns``. It stops once the tool is garbage-collected.
         with self._turns_lock:
             turns = list(self._turns.values())
             self._turns.clear()

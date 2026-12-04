@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.4.0](https://github.com/buildagenta/adk-code-mode/compare/adk-code-mode-v2.3.0...adk-code-mode-v2.4.0) (2026-12-04)
+
+
+### Features
+
+* report each sandbox tool call to an on_tool_call hook ([#38](https://github.com/buildagenta/adk-code-mode/issues/38)) ([2f3726a](https://github.com/buildagenta/adk-code-mode/commit/2f3726ae4e262cc8e72bf4e19107f81121e860bb))
+
 ## [2.3.0](https://github.com/buildagenta/adk-code-mode/compare/adk-code-mode-v2.2.0...adk-code-mode-v2.3.0) (2026-12-04)
 
 

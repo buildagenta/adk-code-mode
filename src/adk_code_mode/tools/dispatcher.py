@@ -69,7 +69,8 @@ class DispatchResult:
 
 @dataclass(frozen=True)
 class ToolCall:
-    """How one tool call from an ``execute_code`` block went, without its result."""
+    """How one tool call from an ``execute_code`` block went: what it was called with,
+    and what it returned or how it failed."""
 
     execution_id: str
     """The ``execute_code`` call's function call id, or the session id without one."""
@@ -78,6 +79,10 @@ class ToolCall:
     name an unknown tool was called by."""
     ok: bool
     duration_seconds: float
+    args: dict[str, Any]
+    """The arguments the code passed, before any callback changed them."""
+    result: Any = None
+    """What a successful call returned, after the after-tool callbacks."""
     error_type: str | None = None
     error_message: str | None = None
     status_code: int | None = None
@@ -162,10 +167,12 @@ class Dispatcher:
         else:
             result = await self._run(nt.resolved.tool, args, timeout)
             path = nt.dotted_path
-        await self._report(path, result, time.monotonic() - started)
+        await self._report(path, args, result, time.monotonic() - started)
         return result
 
-    async def _report(self, path: str, result: DispatchResult, duration_seconds: float) -> None:
+    async def _report(
+        self, path: str, args: dict[str, Any], result: DispatchResult, duration_seconds: float
+    ) -> None:
         if self._on_tool_call is None:
             return
         call = ToolCall(
@@ -173,6 +180,8 @@ class Dispatcher:
             path=path,
             ok=result.ok,
             duration_seconds=duration_seconds,
+            args=args,
+            result=result.value,
             error_type=result.error_type,
             error_message=result.error_message,
             status_code=result.status_code,

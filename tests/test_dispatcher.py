@@ -493,6 +493,7 @@ async def test_on_tool_call_hears_a_call_by_its_dotted_path() -> None:
         True,
         None,
     )
+    assert (call.args, call.result) == ({"x": 1}, {"echoed": {"x": 1}})
     assert call.duration_seconds >= 0
 
 
@@ -504,9 +505,9 @@ async def test_on_tool_call_hears_an_unknown_tool_by_its_name() -> None:
         execution_id="e1",
         on_tool_call=on_tool_call,
     )
-    await d.dispatch("slack.missing", {})
-    assert [(c.path, c.ok, c.error_type) for c in calls] == [
-        ("slack.missing", False, "ToolNotFound")
+    await d.dispatch("slack.missing", {"channel": "general"})
+    assert [(c.path, c.ok, c.error_type, c.args) for c in calls] == [
+        ("slack.missing", False, "ToolNotFound", {"channel": "general"})
     ]
 
 
@@ -522,8 +523,8 @@ async def test_on_tool_call_hears_an_http_error_with_its_status_and_body(
         on_tool_call=on_tool_call,
     )
     await d.dispatch(tool.name, {"name": "Weekend dinner"})
-    assert [(c.ok, c.error_type, c.status_code, c.body) for c in calls] == [
-        (False, "HTTPStatusError", 400, VALIDATION_ERROR)
+    assert [(c.ok, c.error_type, c.status_code, c.body, c.args, c.result) for c in calls] == [
+        (False, "HTTPStatusError", 400, VALIDATION_ERROR, {"name": "Weekend dinner"}, None)
     ]
 
 

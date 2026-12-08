@@ -161,7 +161,7 @@ class _FakeDispatcher:
     async def dispatch(
         self, name: str, args: dict[str, Any], timeout: float | None = None
     ) -> DispatchResult:
-        return DispatchResult(ok=True, value={"ok": True})
+        return DispatchResult(ok=True, response={"ok": True})
 
 
 async def test_handle_tool_call_sends_fallback_error_when_primary_send_fails() -> None:
@@ -195,7 +195,7 @@ class _SlowDispatcher:
         self, name: str, args: dict[str, Any], timeout: float | None = None
     ) -> DispatchResult:
         await asyncio.sleep(3600)
-        return DispatchResult(ok=True, value={"ok": True})
+        return DispatchResult(ok=True, response={"ok": True})
 
 
 async def test_handle_tool_call_answers_a_call_still_running_when_stopped() -> None:

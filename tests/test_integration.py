@@ -200,9 +200,9 @@ async def test_on_tool_call_hears_the_calls_a_block_makes() -> None:
     code = "from tools import echo\necho(message='one')\necho(message='two')\n"
 
     await _run(tool, ctx, code, call_id="run-1")
-    assert [(c.execution_id, c.path, c.ok) for c in calls] == [
-        ("run-1", "echo", True),
-        ("run-1", "echo", True),
+    assert [(c.execution_id, c.path, c.ok, c.args) for c in calls] == [
+        ("run-1", "echo", True, {"message": "one"}),
+        ("run-1", "echo", True, {"message": "two"}),
     ]
 
 

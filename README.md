@@ -244,9 +244,10 @@ To record the tool calls the code makes, pass `on_tool_call`. It hears each call
 ```python
 async def on_call(invocation_context, call):
     # call.execution_id is the execute_code call's id, call.path the tool's dotted
-    # path (e.g. "slack.send_message"), plus call.ok and call.duration_seconds.
-    # A failure also has call.error_type and call.error_message, and an HTTP error
-    # call.status_code and call.body.
+    # path (e.g. "slack.send_message"), plus call.ok, call.duration_seconds and
+    # call.args. call.response is what the tool sent back: a success's result, an
+    # HTTP error's body or an MCP tool's failed CallToolResult. A failure also has
+    # call.error_type and call.error_message, and an HTTP error call.status_code.
     ...
 
 ExecuteCodeTool(tools=..., backend=..., on_tool_call=on_call)

@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.5.0](https://github.com/buildagenta/adk-code-mode/compare/adk-code-mode-v2.4.0...adk-code-mode-v2.5.0) (2026-12-08)
+
+
+### Features
+
+* report each tool call's arguments and response to on_tool_call ([#40](https://github.com/buildagenta/adk-code-mode/issues/40)) ([df64025](https://github.com/buildagenta/adk-code-mode/commit/df64025a9d3557abc40f68d65918ba43172628c5))
+
 ## [2.4.0](https://github.com/buildagenta/adk-code-mode/compare/adk-code-mode-v2.3.0...adk-code-mode-v2.4.0) (2026-12-04)
 
 

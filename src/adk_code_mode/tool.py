@@ -1041,7 +1041,7 @@ async def _handle_tool_call(
         result = dispatch.result()
     try:
         if result.ok:
-            reply: Frame = ToolResultFrame(id=frame.id, ok=True, value=json_safe(result.value))
+            reply: Frame = ToolResultFrame(id=frame.id, ok=True, value=json_safe(result.response))
         else:
             reply = ToolResultFrame(
                 id=frame.id,
@@ -1050,7 +1050,7 @@ async def _handle_tool_call(
                     type=result.error_type or "Error",
                     message=result.error_message or "",
                     status_code=result.status_code,
-                    body=json_safe(result.body),
+                    body=json_safe(result.response),
                 ),
             )
         await session.send(reply)

@@ -148,7 +148,7 @@ async def test_dispatch_success_propagates_value() -> None:
     d = Dispatcher(invocation_context=ctx, registry=reg, execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("echo", {"x": 1})
     assert result.ok is True
-    assert result.value == {"echoed": {"x": 1}}
+    assert result.response == {"echoed": {"x": 1}}
 
 
 async def test_dispatch_unknown_tool_returns_error() -> None:
@@ -184,7 +184,7 @@ async def test_before_callback_short_circuits_tool() -> None:
     d = Dispatcher(invocation_context=ctx, registry=reg, execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("echo", {"x": 1})
     assert result.ok is True
-    assert result.value == {"replaced": True}
+    assert result.response == {"replaced": True}
     assert tool.seen_args is None
     assert seen == {"called": True}
 
@@ -199,7 +199,7 @@ async def test_after_callback_rewrites_response() -> None:
     d = Dispatcher(invocation_context=ctx, registry=reg, execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("echo", {"x": 1})
     assert result.ok is True
-    assert result.value == {"wrapped": {"echoed": {"x": 1}}}
+    assert result.response == {"wrapped": {"echoed": {"x": 1}}}
 
 
 async def test_on_error_callback_can_recover() -> None:
@@ -212,7 +212,7 @@ async def test_on_error_callback_can_recover() -> None:
     d = Dispatcher(invocation_context=ctx, registry=reg, execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("boom", {})
     assert result.ok is True
-    assert result.value == {"recovered": "kaboom"}
+    assert result.response == {"recovered": "kaboom"}
 
 
 async def test_dispatch_rejects_unsupported_tool_actions() -> None:
@@ -231,7 +231,7 @@ async def test_dispatch_preserves_state_and_artifact_side_effects() -> None:
     d = Dispatcher(invocation_context=ctx, registry=reg, execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("stateful", {})
     assert result.ok is True
-    assert result.value == {"ok": True}
+    assert result.response == {"ok": True}
     assert ctx.session.state["counter"] == 1
     keys = await ctx.artifact_service.list_artifact_keys(app_name="a", user_id="u", session_id="s")
     assert "note.txt" in keys
@@ -270,7 +270,7 @@ async def test_dispatch_allows_long_running_tools_with_immediate_response() -> N
     d = Dispatcher(invocation_context=ctx, registry=reg, execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("eager_lr", {})
     assert result.ok is True
-    assert result.value == {"ok": True}
+    assert result.response == {"ok": True}
 
 
 async def test_dispatch_clamps_per_call_timeout_to_host_cap() -> None:
@@ -328,7 +328,7 @@ async def test_rest_http_error_raises_http_status_error(monkeypatch: pytest.Monk
     assert result.ok is False
     assert result.error_type == "HTTPStatusError"
     assert result.status_code == 400
-    assert result.body == VALIDATION_ERROR
+    assert result.response == VALIDATION_ERROR
     assert result.error_message is not None
     assert result.error_message.startswith(f"Tool `{tool.name}` returned HTTP 400: ")
 
@@ -349,7 +349,7 @@ async def test_rest_success_is_returned(monkeypatch: pytest.MonkeyPatch) -> None
     d = Dispatcher(invocation_context=_make_ctx(), registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch(tool.name, {"name": "Weekend dinner"})
     assert result.ok is True
-    assert result.value == {"id": "rule-1"}
+    assert result.response == {"id": "rule-1"}
 
 
 async def test_on_error_callback_sees_the_http_status_error(
@@ -366,7 +366,7 @@ async def test_on_error_callback_sees_the_http_status_error(
     d = Dispatcher(invocation_context=_make_ctx(agent), registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch(tool.name, {"name": "Weekend dinner"})
     assert result.ok is True
-    assert result.value == {"recovered": True}
+    assert result.response == {"recovered": True}
     assert isinstance(seen[0], HTTPStatusError)
     assert seen[0].status_code == 400
 
@@ -402,6 +402,7 @@ async def test_mcp_error_result_raises() -> None:
     assert result.ok is False
     assert result.error_type == "McpToolError"
     assert result.error_message == "Tool `lookup` failed: Venue not found"
+    assert result.response == _MCP_ERROR
 
 
 async def test_mcp_error_raises_through_the_artifact_wrapper() -> None:
@@ -419,7 +420,7 @@ async def test_other_tools_returning_an_error_shape_are_left_alone(value: Any) -
     d = Dispatcher(invocation_context=_make_ctx(), registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("lookup", {})
     assert result.ok is True
-    assert result.value == value
+    assert result.response == value
 
 
 _MCP_RESULT = {
@@ -441,7 +442,7 @@ async def test_mcp_tool_with_output_schema_keeps_the_result_envelope() -> None:
     d = Dispatcher(invocation_context=ctx, registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("lookup", {})
     assert result.ok is True
-    assert result.value == _MCP_RESULT
+    assert result.response == _MCP_RESULT
     assert seen == [_MCP_RESULT]  # Callbacks still see ADK's result.
     # The artifact holds what code got, so reloading it gives the same value.
     [key] = await ctx.artifact_service.list_artifact_keys(app_name="a", user_id="u", session_id="s")
@@ -456,7 +457,7 @@ async def test_mcp_tool_without_output_schema_returns_the_whole_result() -> None
     tool = _FakeMcpTool(_MCP_RESULT, output_schema=None)
     d = Dispatcher(invocation_context=_make_ctx(), registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("lookup", {})
-    assert result.value == _MCP_RESULT
+    assert result.response == _MCP_RESULT
 
 
 class _SlackToolset(BaseToolset):
@@ -493,7 +494,7 @@ async def test_on_tool_call_hears_a_call_by_its_dotted_path() -> None:
         True,
         None,
     )
-    assert (call.args, call.result) == ({"x": 1}, {"echoed": {"x": 1}})
+    assert (call.args, call.response) == ({"x": 1}, {"echoed": {"x": 1}})
     assert call.duration_seconds >= 0
 
 
@@ -523,8 +524,22 @@ async def test_on_tool_call_hears_an_http_error_with_its_status_and_body(
         on_tool_call=on_tool_call,
     )
     await d.dispatch(tool.name, {"name": "Weekend dinner"})
-    assert [(c.ok, c.error_type, c.status_code, c.body, c.args, c.result) for c in calls] == [
-        (False, "HTTPStatusError", 400, VALIDATION_ERROR, {"name": "Weekend dinner"}, None)
+    assert [(c.ok, c.error_type, c.status_code, c.response, c.args) for c in calls] == [
+        (False, "HTTPStatusError", 400, VALIDATION_ERROR, {"name": "Weekend dinner"})
+    ]
+
+
+async def test_on_tool_call_hears_an_mcp_error_with_its_result() -> None:
+    calls, on_tool_call = _recorder()
+    d = Dispatcher(
+        invocation_context=_make_ctx(),  # type: ignore[arg-type]
+        registry=_registry(_FakeMcpTool(_MCP_ERROR, output_schema=None)),
+        execution_id="e1",
+        on_tool_call=on_tool_call,
+    )
+    await d.dispatch("lookup", {"venue": "Hall"})
+    assert [(c.ok, c.error_type, c.status_code, c.response) for c in calls] == [
+        (False, "McpToolError", None, _MCP_ERROR)
     ]
 
 
@@ -537,7 +552,7 @@ async def test_on_tool_call_hears_a_timeout() -> None:
         on_tool_call=on_tool_call,
     )
     await d.dispatch("sleepy", {"delay": 0.5}, timeout=0.05)
-    assert [(c.ok, c.error_type) for c in calls] == [(False, "TimeoutError")]
+    assert [(c.ok, c.error_type, c.response) for c in calls] == [(False, "TimeoutError", None)]
     assert calls[0].duration_seconds >= 0.05
 
 
@@ -553,4 +568,4 @@ async def test_on_tool_call_errors_dont_break_the_call() -> None:
     )
     result = await d.dispatch("echo", {"x": 1})
     assert result.ok is True
-    assert result.value == {"echoed": {"x": 1}}
+    assert result.response == {"echoed": {"x": 1}}

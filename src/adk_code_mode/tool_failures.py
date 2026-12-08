@@ -30,6 +30,15 @@ class HTTPStatusError(Exception):
 class McpToolError(Exception):
     """Raised when an MCP tool reports that its call failed."""
 
+    def __init__(self, tool_name: str, result: dict[str, Any]) -> None:
+        texts = [
+            item["text"]
+            for item in result.get("content") or []
+            if isinstance(item, dict) and item.get("type") == "text"
+        ]
+        super().__init__(f"Tool `{tool_name}` failed: {' '.join(texts)}")
+        self.result = result
+
 
 def raise_for_failed_result(tool: BaseTool, result: Any) -> None:
     """Raise when ADK returns a tool failure as an ordinary value."""
@@ -48,9 +57,4 @@ def raise_for_failed_result(tool: BaseTool, result: Any) -> None:
     # An MCP `CallToolResult` with `isError` set. Other tools, like `load_artifact`
     # reading a saved failed result, return the same shape as ordinary data.
     if isinstance(tool, McpTool) and result.get("isError") is True:
-        texts = [
-            item["text"]
-            for item in result.get("content") or []
-            if isinstance(item, dict) and item.get("type") == "text"
-        ]
-        raise McpToolError(f"Tool `{tool.name}` failed: {' '.join(texts)}")
+        raise McpToolError(tool.name, result)

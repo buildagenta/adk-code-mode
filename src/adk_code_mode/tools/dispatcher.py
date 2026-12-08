@@ -38,7 +38,7 @@ from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types as genai_types
 
-from adk_code_mode.tool_failures import HTTPStatusError, raise_for_failed_result
+from adk_code_mode.tool_failures import HTTPStatusError, McpToolError, raise_for_failed_result
 from adk_code_mode.tool_result_artifacts import ToolResultArtifactTool
 from adk_code_mode.tools.namespacing import Registry
 
@@ -60,11 +60,12 @@ class DispatchResult:
     """Result of a single tool call."""
 
     ok: bool
-    value: Any = None
+    response: Any = None
+    """What the tool sent back: a success's result, an HTTP error's body or an MCP
+    tool's failed ``CallToolResult``. ``None`` when nothing came back."""
     error_type: str | None = None
     error_message: str | None = None
     status_code: int | None = None
-    body: Any = None
 
 
 @dataclass(frozen=True)
@@ -81,12 +82,13 @@ class ToolCall:
     duration_seconds: float
     args: dict[str, Any]
     """The arguments the code passed, before any callback changed them."""
-    result: Any = None
-    """What a successful call returned, after the after-tool callbacks."""
+    response: Any = None
+    """What the tool sent back: a success's result, after the after-tool callbacks,
+    an HTTP error's body or an MCP tool's failed ``CallToolResult``. ``None`` when
+    nothing came back, like a timeout."""
     error_type: str | None = None
     error_message: str | None = None
     status_code: int | None = None
-    body: Any = None
 
 
 ToolCallCallback = Callable[[InvocationContext, ToolCall], Awaitable[None]]
@@ -181,11 +183,10 @@ class Dispatcher:
             ok=result.ok,
             duration_seconds=duration_seconds,
             args=args,
-            result=result.value,
+            response=result.response,
             error_type=result.error_type,
             error_message=result.error_message,
             status_code=result.status_code,
-            body=result.body,
         )
         try:
             await self._on_tool_call(self._ctx, call)
@@ -211,7 +212,7 @@ class Dispatcher:
                 result = await asyncio.wait_for(call, timeout=effective_timeout)
             else:
                 result = await call
-            return DispatchResult(ok=True, value=result)
+            return DispatchResult(ok=True, response=result)
         except asyncio.TimeoutError:
             return DispatchResult(
                 ok=False,
@@ -226,7 +227,14 @@ class Dispatcher:
                 error_type="HTTPStatusError",
                 error_message=str(exc),
                 status_code=exc.status_code,
-                body=exc.body,
+                response=exc.body,
+            )
+        except McpToolError as exc:
+            return DispatchResult(
+                ok=False,
+                error_type="McpToolError",
+                error_message=str(exc),
+                response=exc.result,
             )
         except Exception as exc:
             return DispatchResult(

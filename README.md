@@ -16,6 +16,7 @@ Inspired by Cloudflare's [Code Mode](https://blog.cloudflare.com/code-mode/) and
 - **Bake any Python package into the image** — extend the published base image with anything the model's code needs to `import`, no runtime `pip install` required. The sandbox reports what it has installed, so the model is told about it automatically.
 - **Cross-turn persistence via ADK Artifacts** — files the code creates or changes are saved as artifacts automatically, and `save_artifact` / `load_artifact` / `list_artifacts` are auto-injected and route through your configured `ArtifactService`.
 - **Tool results saved as artifacts** — on by default; every tool's result is persisted as a `code_mode.tool_result` artifact (with optional model-supplied name/description) so hosts can forward outputs and later turns can reload them. The code always gets the full result. Opt out with `save_tool_results_as_artifacts=False`.
+- **Approvals for writes** — a call whose tool needs confirmation (ADK's `require_confirmation`, or any `check_require_confirmation` that returns `True`) is a write. A block with writes asks the person once, listing every write and its arguments, then runs them exactly as shown. See [Writes and approvals](#writes-and-approvals).
 - **Bounded stdout/stderr** — overflow lands in a session artifact instead of poisoning the prompt.
 - **Production-ready remote sandbox** — `RemoteBackend` connects to an isolated per-turn container over WebSocket, reused across the turn's `execute_code` calls. Deploy on any cloud platform (Cloud Run, Fargate, ACI, Kubernetes, Fly.io, etc.).
 - **Local development** — `UnsafeLocalDockerBackend` runs the sandbox against your local Docker daemon for fast iteration. **Not for production** — see [Safety](#-safety).
@@ -302,6 +303,17 @@ print(spilled[-2000:])
 
 A sandbox container is held open for one **turn** (one ADK invocation) and reused across that turn's `execute_code` calls, so cold start is paid at most once per turn. Python globals **and** the working directory persist across a turn's calls and reset between turns — use ADK Artifacts for cross-turn persistence. The container is released when the turn ends (via `await tool.release_invocation(...)` or `await tool.close()`, wired in [Usage](#-usage)) and destroyed by the platform, so no state survives into another turn or tenant.
 
+### Writes and approvals
+
+A call is a write when its tool needs confirmation: `FunctionTool(..., require_confirmation=True)`, an `McpToolset` with `require_confirmation`, or any tool whose `check_require_confirmation` returns `True` for the call. A write can't pause a running block, so every block runs as a dry run first:
+
+1. **Dry run.** Reads run. Each write is recorded and returns a placeholder. Code can print a placeholder, or a key or attribute of one, but passing one to another call or using one in a condition or loop fails the block, and the error tells the model to move those calls to the next block. A block that fails or times out doesn't ask, and its writes don't run.
+2. **One approval per block.** A block with writes asks once, through ADK's `request_confirmation`. The confirmation's `hint` lists each write as a call, and its `payload` is `{"writes": [{"tool": "issues.create", "args": {...}}]}` for clients that render their own approval. The run pauses there, and everything the run's blocks did is saved in session state.
+3. **Approve.** ADK runs `execute_code` again with the person's answer. The writes run from the list exactly as shown, through the usual callbacks with `tool_context.tool_confirmation` set, stopping at the first failure. A fresh sandbox then replays the run's earlier blocks and this one with every call answered from the log, so the code's variables are rebuilt and the model gets the real output.
+4. **Reject.** The block runs again the same way, and each write raises `ToolError` ("Rejected").
+
+Before-tool callbacks run for a write in the dry run as well as when it runs, as they do in ADK's own confirmation flow, so a callback can refuse a write before the person is asked.
+
 ## 🏗️ Architecture
 
 **Host wheel (`adk-code-mode`).** Lives in the same process as your `LlmAgent`. `ExecuteCodeTool.process_llm_request` resolves tools and, when `append_code_mode_metadata_to_system_instruction` is enabled, renders the `<code-mode>` block and appends it to the system instruction. At execution time (`run_async`), it generates a `tools/` Python package of thin stubs, stages the working directory, and opens (or reuses) the turn's sandbox connection — the container spans the whole turn.
@@ -329,8 +341,12 @@ calls within the same turn and reset on the next turn. Every file the code write
 the working directory, and every tool's result, is saved as an artifact; use
 `load_artifact` (imported the same way) to read one in a later turn. Tool calls that
 call APIs raise HTTP errors as `HTTPStatusError` (with `status_code` and `body`);
-other failures raise `ToolError`. Import both from `tools`. Each call can run for up
-to 60s.
+other failures raise `ToolError`. Import both from `tools`. Some calls are writes the
+person must approve. A block that makes writes runs first with each write returning a
+placeholder; the person then approves all of the block's writes at once, and the block
+runs again with their real results. Code can print a write's result, but passing it to
+another call or using it in a condition or loop fails the block, so make calls that
+need a write's result in the next block. Each call can run for up to 60s.
 ~~~
 
 With `append_code_mode_metadata_to_system_instruction` disabled that middle sentence is replaced by the discovery text the pointer tier uses (see [Fitting the budget](#fitting-the-budget)), so the description never points at a section that wasn't appended. With `save_tool_results_as_artifacts=False` the description drops "and every tool's result", and with `include_artifact_tools=False` it drops the `load_artifact` clause. The last sentence follows `timeout_seconds` and is left out when it's `None`.
@@ -451,7 +467,7 @@ Named "Unsafe" intentionally: it binds a TCP listener on `0.0.0.0`, communicates
 
 ## ⚠️ Limitations
 
-- **No credential-requesting tools.** Tools that need ADK to request credentials, confirmations, UI widgets, agent transfer, escalation, or that yield without an immediate response are rejected with a structured error.
+- **No credential-requesting tools.** Tools that need ADK to request credentials, UI widgets, agent transfer, escalation, or that yield without an immediate response are rejected with a structured error. So is a tool that calls `request_confirmation` itself while it runs: mark it with `require_confirmation` instead, so the dry run can hold it.
 - **State is turn-scoped.** Variables and the working directory persist across `execute_code` calls **within** a turn, but reset between turns. Files the code writes and tool results are saved as artifacts; use `load_artifact` to read them in a later turn.
 - **No runtime package installation.** The sandbox ships with the Python Standard Library and the runtime's own dependencies only. Extra packages must be baked into the image at build time.
 

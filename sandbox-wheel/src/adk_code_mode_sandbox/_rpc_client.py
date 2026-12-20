@@ -20,6 +20,7 @@ import uuid
 from typing import Any
 
 from adk_code_mode_sandbox import _interrupt
+from adk_code_mode_sandbox._placeholder import Placeholder, PlaceholderError, find, rule_message
 from adk_code_mode_sandbox.protocol import (
     Frame,
     InterruptFrame,
@@ -65,6 +66,7 @@ class RpcClient:
         self._general_frames: deque[Frame] = deque()
         self._pending_results: dict[str, ToolResultFrame] = {}
         self._closed_error: Exception | None = None
+        self._placeholders: set[str] = set()
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
         self._reader_thread.start()
 
@@ -83,6 +85,9 @@ class RpcClient:
             raise self._closed_error or ProtocolError("control pipe closed by host")
 
     def call(self, name: str, args: dict[str, Any], timeout: float | None = None) -> Any:
+        label = find(args, self._placeholders)
+        if label is not None:
+            raise PlaceholderError(rule_message(label))
         call_id = uuid.uuid4().hex
         self.send(ToolCallFrame(id=call_id, name=name, args=args, timeout=timeout))
         with self._state_changed:
@@ -91,6 +96,8 @@ class RpcClient:
             frame = self._pending_results.pop(call_id, None)
             if frame is None:
                 raise self._closed_error or ProtocolError("control pipe closed by host")
+            if frame.pending:
+                return self._placeholder(name)
             if frame.ok:
                 return frame.value
             err = frame.error
@@ -99,6 +106,11 @@ class RpcClient:
             if err.type == "HTTPStatusError" and err.status_code is not None:
                 raise HTTPStatusError(err.message, err.status_code, err.body)
             raise ToolError(err.type, err.message, err.trace)
+
+    def _placeholder(self, name: str) -> Placeholder:
+        label = f"<result of {name} #{len(self._placeholders) + 1}>"
+        self._placeholders.add(label)
+        return Placeholder(label)
 
     def _read_loop(self) -> None:
         try:
@@ -144,4 +156,12 @@ def call(name: str, args: dict[str, Any], timeout: float | None = None) -> Any:
     return get().call(name, args, timeout)
 
 
-__all__ = ["HTTPStatusError", "RpcClient", "ToolError", "call", "get", "install"]
+__all__ = [
+    "HTTPStatusError",
+    "PlaceholderError",
+    "RpcClient",
+    "ToolError",
+    "call",
+    "get",
+    "install",
+]

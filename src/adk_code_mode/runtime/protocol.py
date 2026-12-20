@@ -22,7 +22,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 
 
 FrameKind = Literal[
@@ -88,12 +88,17 @@ class ToolErrorPayload:
 
 @dataclass(frozen=True)
 class ToolResultFrame:
-    """Host → sandbox. Result for a previously issued ``tool_call``."""
+    """Host → sandbox. Result for a previously issued ``tool_call``.
+
+    ``pending`` answers a write held for approval: the sandbox hands the code a
+    placeholder in place of ``value``.
+    """
 
     id: str = ""
     ok: bool = True
     value: Any = None
     error: ToolErrorPayload | None = None
+    pending: bool = False
     kind: Literal["tool_result"] = "tool_result"
 
 

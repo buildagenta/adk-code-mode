@@ -23,7 +23,7 @@ from mcp.types import Tool as McpToolSpec
 from adk_code_mode.tool_failures import HTTPStatusError
 from adk_code_mode.tool_result_artifacts import ToolResultArtifactTool
 from adk_code_mode.tools import namespacing
-from adk_code_mode.tools.dispatcher import Dispatcher, ToolCall
+from adk_code_mode.tools.dispatcher import Answers, Dispatcher, DispatchResult, LoggedCall, ToolCall
 from adk_code_mode.tools.normaliser import ResolvedTool
 from tests._rest_tool import VALIDATION_ERROR, rest_tool
 
@@ -262,16 +262,75 @@ class _RequiresConfirmationTool(_EchoTool):
         return True
 
 
-async def test_tool_requiring_confirmation_is_rejected_before_it_runs() -> None:
-    def on_error(tool: BaseTool, args: dict[str, Any], tool_context: Any, error: Any) -> Any:
-        return {"recovered": True}
+async def test_a_write_is_held_without_running_or_being_reported() -> None:
+    heard: list[ToolCall] = []
+
+    async def on_tool_call(_ctx: Any, call: ToolCall) -> None:
+        heard.append(call)
 
     tool = _RequiresConfirmationTool()
-    ctx = _make_ctx(_FakeAgent(canonical_on_tool_error_callbacks=[on_error]))
-    d = Dispatcher(invocation_context=ctx, registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
+    d = Dispatcher(
+        invocation_context=_make_ctx(),  # type: ignore[arg-type]
+        registry=_registry(tool),
+        execution_id="e1",
+        on_tool_call=on_tool_call,
+    )
     result = await d.dispatch("echo", {"x": 1})
-    assert result.error_type == "UnsupportedToolActionError"
-    assert "tool confirmations" in (result.error_message or "")
+    assert result.pending
+    assert tool.seen_args is None
+    assert heard == []
+    assert [(call.name, call.args, call.result.pending) for call in d.calls] == [
+        ("echo", {"x": 1}, True)
+    ]
+
+
+async def test_an_approved_write_runs_with_its_confirmation() -> None:
+    seen: list[Any] = []
+
+    class _Tool(_RequiresConfirmationTool):
+        async def run_async(self, *, args: dict[str, Any], tool_context: Any) -> Any:
+            seen.append(tool_context.tool_confirmation.confirmed)
+            return {"done": True}
+
+    d = Dispatcher(invocation_context=_make_ctx(), registry=_registry(_Tool()), execution_id="e1")  # type: ignore[arg-type]
+    result = await d.dispatch("echo", {"x": 1}, confirmed=True)
+    assert result.ok and result.response == {"done": True}
+    assert seen == [True]
+
+
+async def test_a_before_tool_callback_answers_a_write_before_it_is_held() -> None:
+    def before(tool: BaseTool, args: dict[str, Any], tool_context: Any) -> Any:
+        return {"error": "read-only run"}
+
+    ctx = _make_ctx(_FakeAgent(canonical_before_tool_callbacks=[before]))
+    d = Dispatcher(
+        invocation_context=ctx, registry=_registry(_RequiresConfirmationTool()), execution_id="e1"
+    )  # type: ignore[arg-type]
+    result = await d.dispatch("echo", {"x": 1})
+    assert not result.pending
+    assert result.response == {"error": "read-only run"}
+
+
+async def test_answers_replay_logged_calls_in_order_without_running_them() -> None:
+    first = DispatchResult(ok=True, response=1)
+    second = DispatchResult(ok=True, response=2)
+    answers = Answers(
+        [
+            LoggedCall(name="echo", args={"x": 1}, result=first),
+            LoggedCall(name="echo", args={"x": 1}, result=second),
+        ]
+    )
+    tool = _EchoTool()
+    d = Dispatcher(
+        invocation_context=_make_ctx(),  # type: ignore[arg-type]
+        registry=_registry(tool),
+        execution_id="e1",
+        answers=answers,
+    )
+    assert await d.dispatch("echo", {"x": 1}) == first
+    assert await d.dispatch("echo", {"x": 1}) == second
+    missing = await d.dispatch("echo", {"x": 1})
+    assert missing.error_type == "ReplayMismatch"
     assert tool.seen_args is None
 
 

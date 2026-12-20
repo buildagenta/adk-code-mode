@@ -86,6 +86,28 @@ def test_declaration_does_not_shadow_existing_param() -> None:
     assert tool._inject_description is True
 
 
+class _JsonSchemaTool(_ResultTool):
+    def _get_declaration(self) -> types.FunctionDeclaration:
+        return types.FunctionDeclaration(
+            name=self.name,
+            parameters_json_schema={
+                "type": "object",
+                "properties": {"q": {"type": "string"}, "artifact_name": {"type": "string"}},
+                "required": ["q"],
+            },
+        )
+
+
+def test_json_schema_declaration_injects_optional_naming_params() -> None:
+    tool = ToolResultArtifactTool(_JsonSchemaTool({"ok": True}))
+    decl = tool._get_declaration()
+    assert decl is not None and decl.parameters is None
+    schema = cast(dict[str, Any], decl.parameters_json_schema)
+    assert set(schema["properties"]) == {"q", "artifact_name", "artifact_description"}
+    assert schema["properties"]["artifact_name"] == {"type": "string"}  # not shadowed
+    assert schema["required"] == ["q"]
+
+
 @pytest.mark.asyncio
 async def test_result_saved_and_returned_unchanged() -> None:
     ctx = cast(Any, _FakeToolContext())

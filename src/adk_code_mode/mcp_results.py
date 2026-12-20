@@ -13,7 +13,7 @@ from google.adk.tools.mcp_tool.mcp_tool import McpTool
 
 def response_schema(tool: BaseTool) -> dict[str, Any] | None:
     """Describe an MCP result and type its structured content from the tool's output schema."""
-    if not isinstance(tool, McpTool) or not (output := tool.raw_mcp_tool.outputSchema):
+    if not isinstance(tool, McpTool) or not (output := tool.raw_mcp_tool.output_schema):
         return None
     return {
         **{key: output[key] for key in ("$defs", "definitions") if key in output},

@@ -4,19 +4,22 @@
 """Host-side tool dispatcher for code-mode calls.
 
 Replicates the before/after/on-error callback chain from
-``google.adk.flows.llm_flows.functions._execute_single_function_call_async``
-using only public attributes on ``InvocationContext`` and ``LlmAgent``. This
-insulates us from private-API drift.
+``google.adk.flows.llm_flows.tools._caller._execute_single_prepared_call``
+using only public attributes on ``InvocationContext``, ``LlmAgent`` and
+``BaseTool``. This insulates us from private-API drift.
 
 Call sequence matches ADK's own flow:
 
 1. ``plugin_manager.run_before_tool_callback``
 2. ``agent.canonical_before_tool_callbacks`` (first non-``None`` wins)
-3. ``tool.run_async(args=..., tool_context=...)``
-4. On exception: ``plugin_manager.run_on_tool_error_callback`` →
+3. ``tool.check_require_confirmation``: code mode can't pause for one, so a call
+   that needs confirmation is rejected.
+4. ``tool.run_async(args=..., tool_context=...)``
+5. On exception in step 3 or 4: ``plugin_manager.run_on_tool_error_callback`` →
    ``agent.canonical_on_tool_error_callbacks``. If no replacement, re-raise.
-5. ``plugin_manager.run_after_tool_callback``
-6. ``agent.canonical_after_tool_callbacks`` (first non-``None`` replaces result)
+   On cancellation, every error callback hears it for cleanup, then it re-raises.
+6. ``plugin_manager.run_after_tool_callback``
+7. ``agent.canonical_after_tool_callbacks`` (first non-``None`` replaces result)
 
 Once a call has its result, an ``on_tool_call`` hook hears how it went.
 """
@@ -25,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import inspect
 import logging
 import time
@@ -277,22 +281,37 @@ class Dispatcher:
                 response = callback(tool=tool, args=args, tool_context=tool_context)
                 if inspect.isawaitable(response):
                     response = await response
-                if response:
+                if response is not None:
                     break
 
         if response is None:
+            inner = tool._wrapped if isinstance(tool, ToolResultArtifactTool) else tool
             try:
+                # ADK 2 asks the tool itself, so a tool that only overrides
+                # `check_require_confirmation` is held back too. A check that fails
+                # is handled like a tool that fails, as in ADK 2.
+                if await inner.check_require_confirmation(args, tool_context) is True:
+                    raise UnsupportedToolActionError(
+                        f"tool {tool.name!r} requested unsupported ADK actions in code mode: "
+                        "tool confirmations"
+                    )
                 response = await tool.run_async(args=args, tool_context=tool_context)
-                inner = tool._wrapped if isinstance(tool, ToolResultArtifactTool) else tool
                 raise_for_failed_result(inner, response)
-            except BaseException as tool_error:
+            except UnsupportedToolActionError:
+                # A refusal isn't the tool failing, so an error callback can't answer it.
+                raise
+            except asyncio.CancelledError as cancelled:
+                await self._notify_cancelled(
+                    invocation_context, tool, args, tool_context, cancelled
+                )
+                raise
+            except Exception as tool_error:
                 override = await self._run_on_error(
                     invocation_context, tool, args, tool_context, tool_error
                 )
-                if override is not None:
-                    response = override
-                else:
+                if override is None:
                     raise
+                response = override
 
         altered = await plugin_manager.run_after_tool_callback(
             tool=tool, tool_args=args, tool_context=tool_context, result=response
@@ -304,7 +323,7 @@ class Dispatcher:
                 )
                 if inspect.isawaitable(altered):
                     altered = await altered
-                if altered:
+                if altered is not None:
                     break
         if altered is not None:
             response = altered
@@ -327,13 +346,9 @@ class Dispatcher:
         tool: BaseTool,
         args: dict[str, Any],
         tool_context: ToolContext,
-        error: BaseException,
+        error: Exception,
     ) -> Any:
         plugin_manager = invocation_context.plugin_manager
-        # Plugin hook only accepts ``Exception``; promote other ``BaseException``
-        # subclasses (e.g. ``KeyboardInterrupt``) without trying to hand them off.
-        if not isinstance(error, Exception):
-            return None
         error_response = await plugin_manager.run_on_tool_error_callback(
             tool=tool, tool_args=args, tool_context=tool_context, error=error
         )
@@ -349,6 +364,34 @@ class Dispatcher:
             if error_response is not None:
                 return error_response
         return None
+
+    async def _notify_cancelled(
+        self,
+        invocation_context: InvocationContext | Any,
+        tool: BaseTool,
+        args: dict[str, Any],
+        tool_context: ToolContext,
+        cancelled: asyncio.CancelledError,
+    ) -> None:
+        # Like ADK 2, every error callback hears a cancelled call so it can release what
+        # a before-tool callback set up. Results are ignored and failures only logged.
+        callbacks: list[Callable[..., Any]] = [
+            functools.partial(plugin.on_tool_error_callback, tool_args=args)
+            for plugin in invocation_context.plugin_manager.plugins
+        ]
+        agent = self._agent(invocation_context)
+        if agent is not None:
+            callbacks += [
+                functools.partial(callback, args=args)
+                for callback in getattr(agent, "canonical_on_tool_error_callbacks", [])
+            ]
+        for callback in callbacks:
+            try:
+                result = callback(tool=tool, tool_context=tool_context, error=cancelled)
+                if inspect.isawaitable(result):
+                    await result
+            except BaseException:
+                logger.exception("on_tool_error callback raised while %r was cancelled", tool.name)
 
     def _ensure_supported_actions(self, tool_name: str, actions: EventActions) -> None:
         unsupported: list[str] = []
@@ -370,6 +413,10 @@ class Dispatcher:
             unsupported.append("agent state")
         if actions.rewind_before_invocation_id is not None:
             unsupported.append("rewind")
+        if actions.route is not None:
+            unsupported.append("workflow routes")
+        if actions.set_model_response is not None:
+            unsupported.append("model responses")
         if unsupported:
             joined = ", ".join(unsupported)
             raise UnsupportedToolActionError(

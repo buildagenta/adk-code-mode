@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
+from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.plugins.plugin_manager import PluginManager
 from google.adk.sessions.session import Session
 from google.adk.tools.base_tool import BaseTool
@@ -225,6 +226,141 @@ async def test_dispatch_rejects_unsupported_tool_actions() -> None:
     assert "tool confirmations" in (result.error_message or "")
 
 
+async def test_before_callback_returning_an_empty_dict_answers_the_call() -> None:
+    tool = _EchoTool()
+    later: list[bool] = []
+
+    def empty(tool: BaseTool, args: dict[str, Any], tool_context: Any) -> dict[str, Any]:
+        return {}
+
+    def never(tool: BaseTool, args: dict[str, Any], tool_context: Any) -> None:
+        later.append(True)
+
+    agent = _FakeAgent(canonical_before_tool_callbacks=[empty, never])
+    d = Dispatcher(invocation_context=_make_ctx(agent), registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
+    result = await d.dispatch("echo", {"x": 1})
+    assert result.response == {}
+    assert tool.seen_args is None
+    assert later == []
+
+
+async def test_after_callback_returning_an_empty_dict_replaces_the_result() -> None:
+    def empty(tool: BaseTool, args: dict[str, Any], tool_context: Any, tool_response: Any) -> Any:
+        return {}
+
+    def never(tool: BaseTool, args: dict[str, Any], tool_context: Any, tool_response: Any) -> Any:
+        return {"later": True}
+
+    ctx = _make_ctx(_FakeAgent(canonical_after_tool_callbacks=[empty, never]))
+    d = Dispatcher(invocation_context=ctx, registry=_registry(_EchoTool()), execution_id="e1")  # type: ignore[arg-type]
+    result = await d.dispatch("echo", {"x": 1})
+    assert result.response == {}
+
+
+class _RequiresConfirmationTool(_EchoTool):
+    async def check_require_confirmation(self, args: dict[str, Any], tool_context: Any) -> bool:
+        return True
+
+
+async def test_tool_requiring_confirmation_is_rejected_before_it_runs() -> None:
+    def on_error(tool: BaseTool, args: dict[str, Any], tool_context: Any, error: Any) -> Any:
+        return {"recovered": True}
+
+    tool = _RequiresConfirmationTool()
+    ctx = _make_ctx(_FakeAgent(canonical_on_tool_error_callbacks=[on_error]))
+    d = Dispatcher(invocation_context=ctx, registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
+    result = await d.dispatch("echo", {"x": 1})
+    assert result.error_type == "UnsupportedToolActionError"
+    assert "tool confirmations" in (result.error_message or "")
+    assert tool.seen_args is None
+
+
+class _FailingConfirmationTool(_EchoTool):
+    async def check_require_confirmation(self, args: dict[str, Any], tool_context: Any) -> bool:
+        raise ValueError("no confirmation policy")
+
+
+async def test_a_failing_confirmation_check_reaches_the_error_callbacks() -> None:
+    def on_error(tool: BaseTool, args: dict[str, Any], tool_context: Any, error: Any) -> Any:
+        return {"recovered": str(error)}
+
+    tool = _FailingConfirmationTool()
+    ctx = _make_ctx(_FakeAgent(canonical_on_tool_error_callbacks=[on_error]))
+    d = Dispatcher(invocation_context=ctx, registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
+    result = await d.dispatch("echo", {"x": 1})
+    assert result.response == {"recovered": "no confirmation policy"}
+    assert tool.seen_args is None
+
+
+class _SlowConfirmationTool(_EchoTool):
+    async def check_require_confirmation(self, args: dict[str, Any], tool_context: Any) -> bool:
+        await asyncio.sleep(10)
+        return False
+
+
+async def test_a_call_cancelled_during_its_confirmation_check_is_reported() -> None:
+    heard: list[str] = []
+
+    def on_error(tool: BaseTool, args: dict[str, Any], tool_context: Any, error: Any) -> None:
+        heard.append(type(error).__name__)
+
+    ctx = _make_ctx(_FakeAgent(canonical_on_tool_error_callbacks=[on_error]))
+    reg = _registry(_SlowConfirmationTool())
+    d = Dispatcher(invocation_context=ctx, registry=reg, execution_id="e1")  # type: ignore[arg-type]
+    call = asyncio.ensure_future(d.dispatch("echo", {"x": 1}))
+    await asyncio.sleep(0.01)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert heard == ["CancelledError"]
+
+
+class _ActionTool(BaseTool):
+    def __init__(self, **actions: Any) -> None:
+        super().__init__(name="act", description="Sets event actions.")
+        self._actions = actions
+
+    async def run_async(self, *, args: dict[str, Any], tool_context: Any) -> Any:
+        for key, value in self._actions.items():
+            setattr(tool_context.actions, key, value)
+        return {"ok": True}
+
+
+@pytest.mark.parametrize(
+    ("actions", "label"),
+    [({"route": "next"}, "workflow routes"), ({"set_model_response": {"a": 1}}, "model responses")],
+)
+async def test_dispatch_rejects_workflow_actions(actions: dict[str, Any], label: str) -> None:
+    reg = _registry(_ActionTool(**actions))
+    d = Dispatcher(invocation_context=_make_ctx(), registry=reg, execution_id="e1")  # type: ignore[arg-type]
+    result = await d.dispatch("act", {})
+    assert result.error_type == "UnsupportedToolActionError"
+    assert label in (result.error_message or "")
+
+
+async def test_cancelled_call_is_reported_to_every_error_callback() -> None:
+    heard: list[str] = []
+
+    class _Plugin(BasePlugin):
+        async def on_tool_error_callback(self, **kwargs: Any) -> dict[str, Any]:
+            heard.append(f"plugin:{type(kwargs['error']).__name__}")
+            return {"ignored": True}
+
+    def on_error(tool: BaseTool, args: dict[str, Any], tool_context: Any, error: Any) -> None:
+        heard.append(f"agent:{type(error).__name__}")
+        raise RuntimeError("cleanup failed")
+
+    ctx = _make_ctx(_FakeAgent(canonical_on_tool_error_callbacks=[on_error]))
+    ctx.plugin_manager = PluginManager(plugins=[_Plugin(name="p")])
+    d = Dispatcher(invocation_context=ctx, registry=_registry(_SleepTool()), execution_id="e1")  # type: ignore[arg-type]
+    call = asyncio.ensure_future(d.dispatch("sleepy", {"delay": 10}))
+    await asyncio.sleep(0.01)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert heard == ["plugin:CancelledError", "agent:CancelledError"]
+
+
 async def test_dispatch_preserves_state_and_artifact_side_effects() -> None:
     reg = _registry(_StateAndArtifactTool())
     ctx = _make_ctx()
@@ -383,7 +519,7 @@ class _ResultTool(BaseTool):
 class _FakeMcpTool(McpTool):
     def __init__(self, result: Any, *, output_schema: dict[str, Any] | None) -> None:
         spec = McpToolSpec(
-            name="lookup", inputSchema={"type": "object"}, outputSchema=output_schema
+            name="lookup", input_schema={"type": "object"}, output_schema=output_schema
         )
         super().__init__(mcp_tool=spec, mcp_session_manager=MagicMock())
         self._result = result

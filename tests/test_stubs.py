@@ -524,8 +524,8 @@ def test_mcp_output_schema_becomes_typed_dict_return_type() -> None:
         mcp_tool=McpToolSpec(
             name="get_bookings",
             description="List bookings.",
-            inputSchema={"type": "object", "properties": {}},
-            outputSchema=_OUTPUT_SCHEMA,
+            input_schema={"type": "object", "properties": {}},
+            output_schema=_OUTPUT_SCHEMA,
         ),
         mcp_session_manager=MagicMock(),
     )

@@ -127,7 +127,7 @@ def _build_runner(
     runner = Runner(
         app_name="fake-app",
         agent=agent,
-        session_service=InMemorySessionService(),  # type: ignore[no-untyped-call]
+        session_service=InMemorySessionService(),
         artifact_service=InMemoryArtifactService(),
     )
     return runner, "fake-user", "fake-session"
@@ -232,7 +232,7 @@ async def test_agent_catalog_omitted_when_flag_disabled() -> None:
     runner = Runner(
         app_name="fake-app",
         agent=agent,
-        session_service=InMemorySessionService(),  # type: ignore[no-untyped-call]
+        session_service=InMemorySessionService(),
         artifact_service=InMemoryArtifactService(),
     )
 

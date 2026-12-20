@@ -246,6 +246,6 @@ def test_artifact_tools_declarations_omit_tool_context_param() -> None:
     by_name = {t.name: t for t in ARTIFACT_TOOLS}
     save_decl = by_name["save_artifact"]._get_declaration()
     assert save_decl is not None
-    properties: dict[str, Any] = save_decl.parameters.properties or {}  # type: ignore[union-attr]
+    properties: dict[str, Any] = save_decl.parameters_json_schema["properties"]  # type: ignore[index]
     assert "tool_context" not in properties
     assert {"filename", "content", "custom_metadata"}.issubset(properties.keys())

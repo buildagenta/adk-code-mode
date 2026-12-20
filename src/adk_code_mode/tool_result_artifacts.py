@@ -42,6 +42,11 @@ TOOL_RESULT_FILENAME_KEY = "code_mode.artifact_filename"
 
 _ARTIFACT_NAME_PARAM = "artifact_name"
 _ARTIFACT_DESCRIPTION_PARAM = "artifact_description"
+_ARTIFACT_NAME_DESCRIPTION = (
+    "Optional snake_case name for the saved tool-result artifact "
+    "(no extension). Defaults to a name derived from the tool."
+)
+_ARTIFACT_DESCRIPTION_DESCRIPTION = "Optional human-readable description for the saved artifact."
 
 
 class ToolResultArtifactTool(BaseTool):
@@ -69,23 +74,30 @@ class ToolResultArtifactTool(BaseTool):
         if base is None:
             return None
         decl = base.model_copy(deep=True)
+        injected: dict[str, str] = {}
+        if self._inject_name:
+            injected[_ARTIFACT_NAME_PARAM] = _ARTIFACT_NAME_DESCRIPTION
+        if self._inject_description:
+            injected[_ARTIFACT_DESCRIPTION_PARAM] = _ARTIFACT_DESCRIPTION_DESCRIPTION
+        # ADK 2 declares tools with JSON Schema by default, and with a Gemini
+        # `types.Schema` when its `JSON_SCHEMA_FOR_FUNC_DECL` feature is off.
+        if decl.parameters_json_schema is not None:
+            schema = dict(decl.parameters_json_schema)
+            schema["properties"] = {
+                **(schema.get("properties") or {}),
+                **{name: {"type": "string", "description": d} for name, d in injected.items()},
+            }
+            decl.parameters_json_schema = schema
+            return decl
         if decl.parameters is None:
             decl.parameters = types.Schema(type=types.Type.OBJECT, properties={}, required=[])
-        properties = dict(decl.parameters.properties or {})
-        if self._inject_name:
-            properties[_ARTIFACT_NAME_PARAM] = types.Schema(
-                type=types.Type.STRING,
-                description=(
-                    "Optional snake_case name for the saved tool-result artifact "
-                    "(no extension). Defaults to a name derived from the tool."
-                ),
-            )
-        if self._inject_description:
-            properties[_ARTIFACT_DESCRIPTION_PARAM] = types.Schema(
-                type=types.Type.STRING,
-                description="Optional human-readable description for the saved artifact.",
-            )
-        decl.parameters.properties = properties
+        decl.parameters.properties = {
+            **(decl.parameters.properties or {}),
+            **{
+                name: types.Schema(type=types.Type.STRING, description=d)
+                for name, d in injected.items()
+            },
+        }
         return decl
 
     async def run_async(self, *, args: dict[str, Any], tool_context: ToolContext) -> Any:
@@ -135,9 +147,12 @@ def wrap_tool_result_as_artifact(tool: BaseTool) -> ToolResultArtifactTool:
 
 def _declared_param_names(tool: BaseTool) -> set[str]:
     declaration = tool._get_declaration()
-    params = getattr(declaration, "parameters", None) if declaration else None
-    properties = getattr(params, "properties", None) if params else None
-    return set(properties or {})
+    if declaration is None:
+        return set()
+    if declaration.parameters_json_schema is not None:
+        return set(declaration.parameters_json_schema.get("properties") or {})
+    params = declaration.parameters
+    return set((params.properties if params else None) or {})
 
 
 def _default_stem(tool_name: str, tool_context: ToolContext) -> str:

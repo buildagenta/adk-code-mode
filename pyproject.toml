@@ -7,7 +7,7 @@ name = "adk-code-mode"
 dynamic = ["version"]
 description = "A \"Code Mode\" sandboxed code-execution tool for ADK agents to interact with tools, files, and custom packages with Python"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 keywords = ["adk", "code-mode", "execute-code", "agents", "a2a"]
 authors = [
@@ -16,15 +16,15 @@ authors = [
 classifiers = [
   "Development Status :: 4 - Beta",
   "Programming Language :: Python",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: Implementation :: CPython",
 ]
 dependencies = [
-    "google-adk>=1.0.0,<2.0.0",
+    "google-adk[mcp]>=2,<3",
     "google-genai>=1.0.0",
+    "mcp>=2,<3",
     "pydantic>=2.0.0",
     "websockets>=14.0",
 ]
@@ -59,11 +59,11 @@ exclude-newer = "7 days"
 path = "src/adk_code_mode/__about__.py"
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 strict = true
 plugins = ["pydantic.mypy"]
 exclude = ["sandbox-wheel/"]

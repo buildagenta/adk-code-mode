@@ -49,7 +49,7 @@ For local development with `UnsafeLocalDockerBackend`, install the `docker` extr
 pip install adk-code-mode[docker]
 ```
 
-Requires Python 3.10+. Local development requires [Docker](https://docs.docker.com/get-docker/); remote deployment only needs network access to the sandbox URL.
+Requires Python 3.11+ and ADK 2. Local development requires [Docker](https://docs.docker.com/get-docker/); remote deployment only needs network access to the sandbox URL.
 
 ## 🚀 Usage
 

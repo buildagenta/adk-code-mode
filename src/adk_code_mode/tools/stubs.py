@@ -103,9 +103,9 @@ def _schema_dict_from_declaration(declaration: Any) -> dict[str, Any]:
     """Return a JSON-Schema-shaped dict for a tool declaration.
 
     ADK tools expose their schema one of two ways: ``parameters_json_schema``
-    (RestApiTool, MCP tools, anything built from a real JSON Schema) or
-    ``parameters`` (FunctionTool, which builds a Gemini ``types.Schema`` from
-    the function signature). We normalise both to a plain dict.
+    (the default) or ``parameters`` (a FunctionTool with ADK's
+    ``JSON_SCHEMA_FOR_FUNC_DECL`` feature off, which builds a Gemini
+    ``types.Schema`` from the function signature). We normalise both to a plain dict.
     """
     if declaration is None:
         return {}
@@ -126,9 +126,9 @@ def _schema_dict_from_declaration(declaration: Any) -> dict[str, Any]:
 def _effective_schema(schema: Any) -> dict[str, Any]:
     """Normalise a schema fragment to plain JSON Schema and flatten ``allOf``.
 
-    Two shapes reach us. With ADK's ``JSON_SCHEMA_FOR_FUNC_DECL`` feature on,
-    ``parameters_json_schema`` carries untouched JSON Schema. With it off (the
-    default today) ADK converts through a Gemini ``types.Schema``, which
+    Two shapes reach us. With ADK's ``JSON_SCHEMA_FOR_FUNC_DECL`` feature on (the
+    default), ``parameters_json_schema`` carries untouched JSON Schema. With it
+    off, ADK converts through a Gemini ``types.Schema``, which
     upper-cases ``type`` and snake-cases the validation keywords — and drops the
     body of an ``allOf``-wrapped ``$ref`` entirely, which no amount of work here
     can recover.

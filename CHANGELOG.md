@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.0.0](https://github.com/buildagenta/adk-code-mode/compare/adk-code-mode-v2.5.0...adk-code-mode-v3.0.0) (2026-12-20)
+
+
+### ⚠ BREAKING CHANGES
+
+* adk-code-mode now requires ADK 2 and Python 3.11 or later.
+
+### Features
+
+* require ADK 2 ([#42](https://github.com/buildagenta/adk-code-mode/issues/42)) ([68bbed0](https://github.com/buildagenta/adk-code-mode/commit/68bbed06c47f492eb7a19806c3a856310f9cd6fe))
+
 ## [2.5.0](https://github.com/buildagenta/adk-code-mode/compare/adk-code-mode-v2.4.0...adk-code-mode-v2.5.0) (2026-12-08)
 
 

@@ -13,6 +13,9 @@ invocation): the first call connects and uploads the tools, later calls reuse
 the live session with persistent globals + the working directory, and the
 container is released when the turn ends (``release_invocation``, or ``close``
 once the tool is done, with an idle reaper as a safety net).
+
+A block that makes writes asks the person to approve them first; see
+``adk_code_mode.approvals``.
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ from google.adk.tools.base_toolset import BaseToolset
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types as genai_types
 
-from adk_code_mode import metadata
+from adk_code_mode import approvals, metadata
 from adk_code_mode._artifact_tools import ARTIFACT_TOOLS
 from adk_code_mode._json import json_safe
 from adk_code_mode.output import truncate
@@ -64,7 +67,13 @@ from adk_code_mode.runtime.protocol import (
 )
 from adk_code_mode.tool_result_artifacts import ToolResultArtifactTool
 from adk_code_mode.tools import namespacing, normaliser, stubs
-from adk_code_mode.tools.dispatcher import DispatchResult, Dispatcher, ToolCallCallback
+from adk_code_mode.tools.dispatcher import (
+    Answers,
+    DispatchResult,
+    Dispatcher,
+    LoggedCall,
+    ToolCallCallback,
+)
 from adk_code_mode.workspace.files import hash_file, walk_workspace
 
 if TYPE_CHECKING:
@@ -145,6 +154,15 @@ _DESCRIPTION_ERRORS = (
     "`tools`."
 )
 
+_DESCRIPTION_WRITES = (
+    " Some calls are writes the person must approve. A block that makes writes runs "
+    "first with each write returning a placeholder; the person then approves all of "
+    "the block's writes at once, and the block runs again with their real results. "
+    "Code can print a write's result, but passing it to another call or using it in a "
+    "condition or loop fails the block, so make calls that need a write's result in "
+    "the next block."
+)
+
 
 def _build_description(
     *,
@@ -163,7 +181,8 @@ def _build_description(
         saved += "; use `load_artifact` (imported the same way) to read one in a later turn"
     limit = f" Each call can run for up to {timeout_seconds}s." if timeout_seconds else ""
     return (
-        f"{_DESCRIPTION_PREFIX}{pointer}{_DESCRIPTION_OUTPUT}{saved}.{_DESCRIPTION_ERRORS}{limit}"
+        f"{_DESCRIPTION_PREFIX}{pointer}{_DESCRIPTION_OUTPUT}{saved}.{_DESCRIPTION_ERRORS}"
+        f"{_DESCRIPTION_WRITES}{limit}"
     )
 
 
@@ -413,37 +432,60 @@ class ExecuteCodeTool(BaseTool):
     async def _run_async_locked(self, *, args: dict[str, Any], tool_context: ToolContext) -> Any:
         code = args["code"]
         if self._max_code_chars and len(code) > self._max_code_chars:
-            return {
-                "stdout": "",
-                "stderr": (
-                    f"Code exceeds maximum allowed length "
-                    f"({len(code):,} > {self._max_code_chars:,} chars)."
-                ),
-                "output_files": [],
-            }
+            return _result(
+                f"Code exceeds maximum allowed length "
+                f"({len(code):,} > {self._max_code_chars:,} chars)."
+            )
+        if tool_context.tool_confirmation is not None:
+            return await self._resume(code, tool_context)
 
-        invocation_context = tool_context._invocation_context
         invocation_id = tool_context.invocation_id
-        execution_id = tool_context.function_call_id or invocation_context.session.id
-
         turn = self._turns.get(invocation_id)
         if turn is None:
             ns_tools = await self._get_or_resolve_tools(tool_context)
-            prepared = self._prepare_tool_surface(ns_tools)
-            turn = await self._create_turn(invocation_id, prepared)
-        else:
-            prepared = turn.prepared
+            turn = await self._create_turn(invocation_id, self._prepare_tool_surface(ns_tools))
+        elif turn.awaiting_approval:
+            return _result(approvals.STILL_WAITING)
+        return await self._run_and_report(turn, code, tool_context, answers=None)
 
+    async def _run_and_report(
+        self,
+        turn: "_TurnSession",
+        code: str,
+        tool_context: ToolContext,
+        answers: Answers | None,
+    ) -> dict[str, Any]:
+        """Run one block on ``turn`` and build the model's result from its output.
+
+        A block that made writes and finished cleanly asks for approval instead.
+        """
+        invocation_context = tool_context._invocation_context
+        execution_id = _execution_id(tool_context)
         turn.mark_in_use()
         try:
             try:
                 turn, result, dispatcher, stopped = await self._run_block_reconnecting(
-                    invocation_id, turn, prepared, invocation_context, code, execution_id
+                    tool_context.invocation_id,
+                    turn,
+                    invocation_context,
+                    code,
+                    execution_id,
+                    answers,
                 )
             except asyncio.TimeoutError:
                 return _not_stopped_result(self.timeout_seconds)
             except _BlockConnectionLost as exc:
                 return _connection_lost_result(exc.state)
+
+            block = approvals.LoggedBlock(code=code, calls=dispatcher.calls)
+            turn.blocks.append(block)
+            if block.writes and result.exit_code == 0 and not stopped:
+                turn.awaiting_approval = True
+                tool_context.request_confirmation(
+                    hint=approvals.hint(block.writes), payload=approvals.payload(block.writes)
+                )
+                tool_context.state[approvals.STATE_KEY] = approvals.save(execution_id, turn.blocks)
+                return _result(approvals.WAITING)
 
             output_files = turn.workspace.collect_outputs()
             await self._fire_artifacts_saved(invocation_context, dispatcher.artifact_delta)
@@ -451,6 +493,8 @@ class ExecuteCodeTool(BaseTool):
             stderr = _stderr_with_exit_code(result.stderr, result.exit_code)
             if stopped:
                 stderr = f"{stderr}\n{_stopped_message(self.timeout_seconds)}"
+            if block.writes:
+                stderr = f"{stderr}\n{approvals.NOT_ASKED}"
             stdout_res, stderr_res = await asyncio.gather(
                 truncate(
                     result.stdout,
@@ -477,6 +521,89 @@ class ExecuteCodeTool(BaseTool):
             }
         finally:
             turn.mark_idle()
+
+    async def _resume(self, code: str, tool_context: ToolContext) -> dict[str, Any]:
+        """Finish a block the person answered: run its writes if approved, then replay it.
+
+        The sandbox that ran the dry run is gone, so a fresh one replays the run's
+        earlier blocks to rebuild their variables, then this block, with every call
+        answered from the log.
+        """
+        saved = tool_context.state.get(approvals.STATE_KEY)
+        blocks = approvals.load(saved, _execution_id(tool_context))
+        if not blocks:
+            return _result(approvals.NOTHING_WAITING)
+        tool_context.state[approvals.STATE_KEY] = None
+        *earlier, block = blocks
+
+        invocation_context = tool_context._invocation_context
+        invocation_id = tool_context.invocation_id
+        with self._turns_lock:
+            stale = self._turns.pop(invocation_id, None)
+        if stale is not None:
+            await stale.aclose()
+        ns_tools = await self._get_or_resolve_tools(tool_context)
+        prepared = self._prepare_tool_surface(ns_tools)
+
+        confirmation = tool_context.tool_confirmation
+        if confirmation is not None and confirmation.confirmed:
+            results = await self._run_writes(prepared, tool_context, block.writes)
+        else:
+            results = [approvals.REJECTED] * len(block.writes)
+        answered = iter(results)
+        calls = [
+            LoggedCall(name=call.name, args=call.args, result=next(answered))
+            if call.result.pending
+            else call
+            for call in block.calls
+        ]
+
+        turn = await self._create_turn(invocation_id, prepared)
+        for earlier_block in earlier:
+            turn.mark_in_use()
+            try:
+                turn, _, dispatcher, _ = await self._run_block_reconnecting(
+                    invocation_id,
+                    turn,
+                    invocation_context,
+                    earlier_block.code,
+                    _execution_id(tool_context),
+                    Answers(earlier_block.calls),
+                )
+            except (asyncio.TimeoutError, _BlockConnectionLost):
+                return _replay_failed_result(block.writes, results)
+            finally:
+                turn.mark_idle()
+            turn.blocks.append(
+                approvals.LoggedBlock(code=earlier_block.code, calls=dispatcher.calls)
+            )
+        # Files the earlier blocks wrote were already saved when they first ran.
+        turn.workspace.collect_outputs()
+        return await self._run_and_report(turn, code, tool_context, Answers(calls))
+
+    async def _run_writes(
+        self,
+        prepared: "_PreparedToolSurface",
+        tool_context: ToolContext,
+        writes: list[LoggedCall],
+    ) -> list[DispatchResult]:
+        """Run approved writes in order, stopping at the first one that fails."""
+        invocation_context = tool_context._invocation_context
+        dispatcher = Dispatcher(
+            invocation_context=invocation_context,
+            registry=prepared.registry,
+            execution_id=_execution_id(tool_context),
+            per_tool_timeout_seconds=self._per_tool_timeout_seconds,
+            on_tool_call=self._on_tool_call,
+        )
+        results: list[DispatchResult] = []
+        for write in writes:
+            if results and not results[-1].ok:
+                results.append(approvals.NOT_RUN)
+                continue
+            results.append(await dispatcher.dispatch(write.name, write.args, confirmed=True))
+        await self._fire_artifacts_saved(invocation_context, dispatcher.artifact_delta)
+        return results
 
     async def release_invocation(self, invocation_id: str) -> None:
         """Release the turn's sandbox container as soon as the turn ends.
@@ -577,6 +704,7 @@ class ExecuteCodeTool(BaseTool):
         invocation_context: InvocationContext,
         code: str,
         execution_id: str,
+        answers: Answers | None,
     ) -> tuple[SandboxResult, Dispatcher, bool]:
         """Run one code block on ``turn``'s session, bounded by ``timeout_seconds``.
 
@@ -592,6 +720,7 @@ class ExecuteCodeTool(BaseTool):
             execution_id=execution_id,
             per_tool_timeout_seconds=self._per_tool_timeout_seconds,
             on_tool_call=self._on_tool_call,
+            answers=answers,
         )
         stop = asyncio.Event()
         block = asyncio.create_task(
@@ -634,10 +763,10 @@ class ExecuteCodeTool(BaseTool):
         self,
         invocation_id: str,
         turn: "_TurnSession",
-        prepared: "_PreparedToolSurface",
         invocation_context: InvocationContext,
         code: str,
         execution_id: str,
+        answers: Answers | None,
     ) -> tuple["_TurnSession", SandboxResult, Dispatcher, bool]:
         """Run the block, reconnecting once only if the code never reached the sandbox.
 
@@ -651,7 +780,7 @@ class ExecuteCodeTool(BaseTool):
         for attempt in range(_MAX_BLOCK_ATTEMPTS):
             try:
                 result, dispatcher, stopped = await self._run_attempt(
-                    turn, invocation_context, code, execution_id
+                    turn, invocation_context, code, execution_id, answers
                 )
                 return turn, result, dispatcher, stopped
             except asyncio.TimeoutError:
@@ -664,7 +793,7 @@ class ExecuteCodeTool(BaseTool):
                 # Code never ran: reconnect on a fresh (cold) container and retry.
                 # A failed reconnect leaves the code un-run, so report it as such.
                 try:
-                    turn = await self._create_turn(invocation_id, prepared)
+                    turn = await self._create_turn(invocation_id, turn.prepared)
                 except Exception as reconnect_exc:
                     logger.debug("failed to reconnect turn session", exc_info=True)
                     raise _BlockConnectionLost(_BlockRunState.NOT_RUN) from reconnect_exc
@@ -819,6 +948,8 @@ class _TurnSession:
     prepared: _PreparedToolSurface
     last_used: float
     in_use: bool = False
+    blocks: list[approvals.LoggedBlock] = dataclasses.field(default_factory=list)
+    awaiting_approval: bool = False
 
     def mark_in_use(self) -> None:
         self.in_use = True
@@ -836,6 +967,29 @@ class _TurnSession:
         except Exception:
             logger.debug("error closing turn session", exc_info=True)
         self.workspace.cleanup()
+
+
+def _execution_id(tool_context: ToolContext) -> str:
+    return tool_context.function_call_id or tool_context._invocation_context.session.id
+
+
+def _result(stderr: str) -> dict[str, Any]:
+    return {"stdout": "", "stderr": stderr, "output_files": []}
+
+
+def _replay_failed_result(
+    writes: list[LoggedCall], results: list[DispatchResult]
+) -> dict[str, Any]:
+    """Message the model when a block's writes were answered but its replay failed."""
+    lines = [
+        f"- {approvals.format_write(write)}: "
+        + ("ran" if result.ok else f"{result.error_type}: {result.error_message}")
+        for write, result in zip(writes, results)
+    ]
+    return _result(
+        "The person answered this block's writes, but the sandbox failed while rerunning "
+        "the code, so its output and variables are lost. The writes:\n" + "\n".join(lines)
+    )
 
 
 def _ran_too_long(timeout_seconds: int | None) -> str:
@@ -1040,8 +1194,10 @@ async def _handle_tool_call(
     else:
         result = dispatch.result()
     try:
-        if result.ok:
-            reply: Frame = ToolResultFrame(id=frame.id, ok=True, value=json_safe(result.response))
+        if result.pending:
+            reply: Frame = ToolResultFrame(id=frame.id, pending=True)
+        elif result.ok:
+            reply = ToolResultFrame(id=frame.id, ok=True, value=json_safe(result.response))
         else:
             reply = ToolResultFrame(
                 id=frame.id,

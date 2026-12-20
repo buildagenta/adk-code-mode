@@ -263,12 +263,56 @@ class _RequiresConfirmationTool(_EchoTool):
 
 
 async def test_tool_requiring_confirmation_is_rejected_before_it_runs() -> None:
+    def on_error(tool: BaseTool, args: dict[str, Any], tool_context: Any, error: Any) -> Any:
+        return {"recovered": True}
+
     tool = _RequiresConfirmationTool()
-    d = Dispatcher(invocation_context=_make_ctx(), registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
+    ctx = _make_ctx(_FakeAgent(canonical_on_tool_error_callbacks=[on_error]))
+    d = Dispatcher(invocation_context=ctx, registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("echo", {"x": 1})
     assert result.error_type == "UnsupportedToolActionError"
     assert "tool confirmations" in (result.error_message or "")
     assert tool.seen_args is None
+
+
+class _FailingConfirmationTool(_EchoTool):
+    async def check_require_confirmation(self, args: dict[str, Any], tool_context: Any) -> bool:
+        raise ValueError("no confirmation policy")
+
+
+async def test_a_failing_confirmation_check_reaches_the_error_callbacks() -> None:
+    def on_error(tool: BaseTool, args: dict[str, Any], tool_context: Any, error: Any) -> Any:
+        return {"recovered": str(error)}
+
+    tool = _FailingConfirmationTool()
+    ctx = _make_ctx(_FakeAgent(canonical_on_tool_error_callbacks=[on_error]))
+    d = Dispatcher(invocation_context=ctx, registry=_registry(tool), execution_id="e1")  # type: ignore[arg-type]
+    result = await d.dispatch("echo", {"x": 1})
+    assert result.response == {"recovered": "no confirmation policy"}
+    assert tool.seen_args is None
+
+
+class _SlowConfirmationTool(_EchoTool):
+    async def check_require_confirmation(self, args: dict[str, Any], tool_context: Any) -> bool:
+        await asyncio.sleep(10)
+        return False
+
+
+async def test_a_call_cancelled_during_its_confirmation_check_is_reported() -> None:
+    heard: list[str] = []
+
+    def on_error(tool: BaseTool, args: dict[str, Any], tool_context: Any, error: Any) -> None:
+        heard.append(type(error).__name__)
+
+    ctx = _make_ctx(_FakeAgent(canonical_on_tool_error_callbacks=[on_error]))
+    reg = _registry(_SlowConfirmationTool())
+    d = Dispatcher(invocation_context=ctx, registry=reg, execution_id="e1")  # type: ignore[arg-type]
+    call = asyncio.ensure_future(d.dispatch("echo", {"x": 1}))
+    await asyncio.sleep(0.01)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert heard == ["CancelledError"]
 
 
 class _ActionTool(BaseTool):

@@ -15,7 +15,7 @@ Call sequence matches ADK's own flow:
 3. ``tool.check_require_confirmation``: code mode can't pause for one, so a call
    that needs confirmation is rejected.
 4. ``tool.run_async(args=..., tool_context=...)``
-5. On exception: ``plugin_manager.run_on_tool_error_callback`` →
+5. On exception in step 3 or 4: ``plugin_manager.run_on_tool_error_callback`` →
    ``agent.canonical_on_tool_error_callbacks``. If no replacement, re-raise.
    On cancellation, every error callback hears it for cleanup, then it re-raises.
 6. ``plugin_manager.run_after_tool_callback``
@@ -286,16 +286,20 @@ class Dispatcher:
 
         if response is None:
             inner = tool._wrapped if isinstance(tool, ToolResultArtifactTool) else tool
-            # ADK 2 asks the tool itself, so a tool that only overrides
-            # `check_require_confirmation` is held back too.
-            if await inner.check_require_confirmation(args, tool_context) is True:
-                raise UnsupportedToolActionError(
-                    f"tool {tool.name!r} requested unsupported ADK actions in code mode: "
-                    "tool confirmations"
-                )
             try:
+                # ADK 2 asks the tool itself, so a tool that only overrides
+                # `check_require_confirmation` is held back too. A check that fails
+                # is handled like a tool that fails, as in ADK 2.
+                if await inner.check_require_confirmation(args, tool_context) is True:
+                    raise UnsupportedToolActionError(
+                        f"tool {tool.name!r} requested unsupported ADK actions in code mode: "
+                        "tool confirmations"
+                    )
                 response = await tool.run_async(args=args, tool_context=tool_context)
                 raise_for_failed_result(inner, response)
+            except UnsupportedToolActionError:
+                # A refusal isn't the tool failing, so an error callback can't answer it.
+                raise
             except asyncio.CancelledError as cancelled:
                 await self._notify_cancelled(
                     invocation_context, tool, args, tool_context, cancelled

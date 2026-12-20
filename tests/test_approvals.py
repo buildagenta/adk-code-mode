@@ -113,7 +113,7 @@ def _confirmation_requests(events: list[Any]) -> list[genai_types.FunctionCall]:
     ]
 
 
-def _last_result(events: list[Any]) -> dict[str, Any]:
+def _last_result(events: list[Any]) -> Any:
     results = [
         response.response
         for event in events
@@ -137,6 +137,7 @@ async def test_a_block_with_several_writes_asks_once_and_runs_them_as_shown() ->
 
     events = await chat.start()
     (request,) = _confirmation_requests(events)
+    assert request.args is not None
     confirmation = request.args["toolConfirmation"]
     assert confirmation["payload"] == {
         "writes": [

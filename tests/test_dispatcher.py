@@ -303,9 +303,8 @@ async def test_a_before_tool_callback_answers_a_write_before_it_is_held() -> Non
         return {"error": "read-only run"}
 
     ctx = _make_ctx(_FakeAgent(canonical_before_tool_callbacks=[before]))
-    d = Dispatcher(
-        invocation_context=ctx, registry=_registry(_RequiresConfirmationTool()), execution_id="e1"
-    )  # type: ignore[arg-type]
+    reg = _registry(_RequiresConfirmationTool())
+    d = Dispatcher(invocation_context=ctx, registry=reg, execution_id="e1")  # type: ignore[arg-type]
     result = await d.dispatch("echo", {"x": 1})
     assert not result.pending
     assert result.response == {"error": "read-only run"}

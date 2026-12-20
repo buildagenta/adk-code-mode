@@ -71,7 +71,7 @@ class ToolResultArtifactTool(BaseTool):
 
     @property
     def wrapped(self) -> BaseTool:
-        """The tool whose results this saves, which callbacks see in its place."""
+        """The tool whose results this saves. Tool callbacks are passed this wrapper."""
         return self._wrapped
 
     def _get_declaration(self) -> Optional[types.FunctionDeclaration]:

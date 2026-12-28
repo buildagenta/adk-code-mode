@@ -90,8 +90,8 @@ class ToolErrorPayload:
 class ToolResultFrame:
     """Host → sandbox. Result for a previously issued ``tool_call``.
 
-    ``pending`` answers a write held for approval: the sandbox hands the code a
-    placeholder in place of ``value``.
+    ``pending`` answers a write held for approval, and ``rejected`` one the person
+    rejected: the sandbox hands the code a placeholder in place of ``value``.
     """
 
     id: str = ""
@@ -99,6 +99,7 @@ class ToolResultFrame:
     value: Any = None
     error: ToolErrorPayload | None = None
     pending: bool = False
+    rejected: bool = False
     kind: Literal["tool_result"] = "tool_result"
 
 

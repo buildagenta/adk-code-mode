@@ -9,6 +9,7 @@ block's dry run asks once, the run pauses, and the answer resumes it.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -185,9 +186,9 @@ async def test_a_write_that_depends_on_another_write_fails_the_dry_run() -> None
     assert result["stdout"] == (
         "<result of create_issue #1>['id'] \"<result of create_issue #1>\"\n"
     )
-    assert "isn't available yet" in result["stderr"]
-    assert "Move the calls that use it to the next execute_code block" in result["stderr"]
-    assert "None of this block's writes ran" in result["stderr"]
+    assert "<result of create_issue #1> isn't available" in result["stderr"]
+    assert "move the calls that use it to the next execute_code block" in result["stderr"]
+    assert result["stderr"].endswith('so these didn\'t run:\n- create_issue(title="A")')
 
 
 @pytest.mark.asyncio
@@ -206,17 +207,7 @@ async def test_a_write_result_used_in_a_condition_fails_the_dry_run() -> None:
 
     events = await chat.start()
     assert _confirmation_requests(events) == []
-    assert "isn't available yet" in _last_result(events)["stderr"]
-
-
-@pytest.mark.asyncio
-async def test_rejected_writes_raise_when_the_block_runs_again() -> None:
-    issues = _Issues()
-    chat = _Chat(issues, "from tools import create_issue\ncreate_issue(title='A')\n")
-
-    events = await chat.answer(await chat.start(), confirmed=False)
-    assert issues.created == []
-    assert "Rejected: The person rejected this write" in _last_result(events)["stderr"]
+    assert "<result of create_issue #1> isn't available" in _last_result(events)["stderr"]
 
 
 @pytest.mark.asyncio
@@ -239,24 +230,23 @@ async def test_writes_stop_at_the_first_failure() -> None:
     assert "NotRun: This write didn't run because an earlier write in the block failed" in stdout
 
 
+# Everything but the read is a write, and only `create_issue` needs approval.
+_WRITES: dict[str, Any] = {"is_write": lambda tool: tool.name != "list_issues"}
+
 _WRITES_THAT_DO_AND_DONT_ASK = (
     "from tools import add_label, create_issue, list_issues\n"
     "add_label(title='first')\n"
-    "create_issue(title='A')\n"
+    "print(create_issue(title='A'))\n"
     "print(len(list_issues()))\n"
-    "try:\n"
-    "    print(add_label(title='second'))\n"
-    "except Exception as error:\n"
-    "    print(error)\n"
+    "add_label(title='second')\n"
+    "print('finished')\n"
 )
 
 
 @pytest.mark.asyncio
 async def test_writes_after_one_that_waits_are_held_and_run_in_order() -> None:
     issues = _Issues()
-    chat = _Chat(
-        issues, _WRITES_THAT_DO_AND_DONT_ASK, is_write=lambda tool: tool.name != "list_issues"
-    )
+    chat = _Chat(issues, _WRITES_THAT_DO_AND_DONT_ASK, **_WRITES)
 
     events = await chat.start()
     (request,) = _confirmation_requests(events)
@@ -268,22 +258,114 @@ async def test_writes_after_one_that_waits_are_held_and_run_in_order() -> None:
     assert issues.created == ["label first"]
     assert issues.reads == 1
 
-    await chat.answer(events, confirmed=True)
+    events = await chat.answer(events, confirmed=True)
     assert issues.created == ["label first", "A", "label second"]
+    assert _last_result(events)["stdout"] == "{'id': 2}\n1\nfinished\n"
+    assert _last_result(events)["stderr"] == ""
 
 
 @pytest.mark.asyncio
-async def test_a_held_write_doesnt_run_when_the_one_before_it_is_rejected() -> None:
+async def test_rejecting_skips_only_the_listed_writes() -> None:
     issues = _Issues()
-    code = _WRITES_THAT_DO_AND_DONT_ASK.replace(
-        "create_issue(title='A')\n",
-        "try:\n    create_issue(title='A')\nexcept Exception:\n    pass\n",
-    )
-    chat = _Chat(issues, code, is_write=lambda tool: tool.name != "list_issues")
+    chat = _Chat(issues, _WRITES_THAT_DO_AND_DONT_ASK, **_WRITES)
 
     events = await chat.answer(await chat.start(), confirmed=False)
+    assert issues.created == ["label first", "label second"]
+    result = _last_result(events)
+    assert result["stdout"] == "<create_issue #1 was rejected>\n1\nfinished\n"
+    assert result["stderr"] == (
+        "What happened to the writes that waited for the person's approval:\n"
+        '- create_issue(title="A"): Rejected: The person rejected this write, so it didn\'t run.\n'
+        '- add_label(title="second"): ran'
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_later_block_cant_use_a_rejected_writes_result() -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "from tools import add_label, create_issue\na = create_issue(title='A')\n",
+        "add_label(title=a['id'])\n",
+    )
+
+    events = await chat.answer(await chat.start(), confirmed=False)
+    assert issues.created == []
+    stderr = _last_result(events)["stderr"]
+    assert "<create_issue #1 was rejected>['id'] isn't available" in stderr
+
+
+@pytest.mark.asyncio
+async def test_a_block_that_fails_says_which_writes_didnt_run() -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "from tools import add_label, create_issue\n"
+        "add_label(title='first')\n"
+        "create_issue(title='A')\n"
+        "raise ValueError('oops')\n",
+        **_WRITES,
+    )
+
+    stderr = _last_result(await chat.start())["stderr"]
     assert issues.created == ["label first"]
-    assert "NotRun: This write didn't run" in _last_result(events)["stdout"]
+    assert stderr.endswith('so these didn\'t run:\n- create_issue(title="A")')
+
+
+@pytest.mark.asyncio
+async def test_code_that_fails_after_its_writes_ran_says_they_did() -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "from tools import create_issue\nprint(create_issue(title='A')['missing'])\n",
+    )
+
+    events = await chat.answer(await chat.start(), confirmed=True)
+    assert issues.created == ["A"]
+    stderr = _last_result(events)["stderr"]
+    assert "KeyError: 'missing'" in stderr
+    assert stderr.endswith('approval:\n- create_issue(title="A"): ran')
+
+
+def _dies_the_second_time(flag: Path) -> str:
+    """Code that ends its sandbox when a replay runs it again."""
+    return (
+        "import os, pathlib\n"
+        f"flag = pathlib.Path({str(flag)!r})\n"
+        "if flag.exists():\n"
+        "    os._exit(1)\n"
+        "flag.touch()\n"
+    )
+
+
+@pytest.mark.asyncio
+async def test_writes_dont_run_when_the_sandbox_fails_before_them(tmp_path: Path) -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        _dies_the_second_time(tmp_path / "ran"),
+        "from tools import create_issue\ncreate_issue(title='A')\n",
+    )
+
+    events = await chat.answer(await chat.start(), confirmed=True)
+    assert issues.created == []
+    assert "before this block's writes ran" in _last_result(events)["stderr"]
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_that_fails_after_the_writes_says_they_ran(tmp_path: Path) -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "from tools import create_issue\ncreate_issue(title='A')\n"
+        + _dies_the_second_time(tmp_path / "ran"),
+    )
+
+    events = await chat.answer(await chat.start(), confirmed=True)
+    assert issues.created == ["A"]
+    stderr = _last_result(events)["stderr"]
+    assert "Don't run the code again" in stderr
+    assert stderr.endswith('- create_issue(title="A"): ran')
 
 
 @pytest.mark.asyncio

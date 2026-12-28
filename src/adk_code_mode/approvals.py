@@ -10,19 +10,21 @@ with a placeholder. A block with writes then asks the person once, through ADK's
 there, so everything the run's blocks did is saved in session state.
 
 A write that doesn't need confirmation is held too when it comes after one that does,
-so they run in order. It isn't listed, and doesn't run if the person rejects the block.
+so they run in order. It isn't listed, and runs whatever the person answers.
 
-Once the person answers, ADK runs ``execute_code`` again with the same code. If they
-approved, the writes run in order from the list, stopping at the first failure. A
-fresh sandbox then replays the run's earlier blocks and this one with every call
-answered from the log, so the code's variables are rebuilt and the model gets the
-real output. If they rejected, the replay answers each write with an error instead.
+Once the person answers, ADK runs ``execute_code`` again with the same code. A fresh
+sandbox replays the run's earlier blocks with every call answered from the log, to
+rebuild their variables. The held writes then run in order, stopping at the first
+failure, without the listed ones if the person rejected them. Last, this block is
+replayed the same way, so the model gets the real output. A rejected write answers
+with a placeholder again, not an error: the dry run showed that nothing else in the
+block depends on its result, so the rest of the code runs.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -39,13 +41,12 @@ REJECTED = DispatchResult(
     ok=False,
     error_type="Rejected",
     error_message="The person rejected this write, so it didn't run.",
+    rejected=True,
 )
 NOT_RUN = DispatchResult(
     ok=False,
     error_type="NotRun",
-    error_message=(
-        "This write didn't run because an earlier write in the block failed or was rejected."
-    ),
+    error_message="This write didn't run because an earlier write in the block failed.",
 )
 
 # Messages for the model
@@ -54,11 +55,22 @@ STILL_WAITING = (
     "An earlier block's writes are waiting for the person's approval. Wait for their "
     "answer before running more code."
 )
-NOT_ASKED = (
-    "None of this block's writes ran: a block only asks the person to approve its "
-    "writes once it finishes without an error."
-)
 NOTHING_WAITING = "This code has no writes waiting for approval, so nothing ran."
+NOT_REBUILT = (
+    "The sandbox failed before this block's writes ran, so none of them did, and the "
+    "variables from earlier blocks are lost. You can run the code again."
+)
+
+# Headings for the model, each above a list of a block's held writes
+NOT_ASKED = (
+    "The person is only asked to approve a block's writes once it finishes without an "
+    "error, so these didn't run:"
+)
+ANSWERED = "What happened to the writes that waited for the person's approval:"
+OUTPUT_LOST = (
+    "The person answered, but the sandbox failed while running the code again, so its "
+    "output and variables are lost. Don't run the code again. What happened to its writes:"
+)
 
 
 @dataclass(frozen=True)
@@ -129,6 +141,20 @@ async def default_request(tool_context: ToolContext, writes: list[PendingWrite])
     )
 
 
+def describe_writes(heading: str, writes: Sequence[LoggedCall]) -> str:
+    """List a block's held writes for the model, with what happened to each one answered."""
+    lines = [f"- {format_write(write.name, write.args)}{_outcome(write)}" for write in writes]
+    return "\n".join([heading, *lines])
+
+
+def _outcome(write: LoggedCall) -> str:
+    if write.result.pending:
+        return ""
+    if write.result.ok:
+        return ": ran"
+    return f": {write.result.error_type}: {write.result.error_message}"
+
+
 def format_write(path: str, args: dict[str, Any]) -> str:
     """Render a write as a call, e.g. ``issues.create(title="Bug")``."""
     rendered = ", ".join(
@@ -138,9 +164,12 @@ def format_write(path: str, args: dict[str, Any]) -> str:
 
 
 __all__ = [
-    "NOT_ASKED",
+    "ANSWERED",
     "NOTHING_WAITING",
+    "NOT_ASKED",
+    "NOT_REBUILT",
     "NOT_RUN",
+    "OUTPUT_LOST",
     "REJECTED",
     "STATE_KEY",
     "STILL_WAITING",
@@ -150,6 +179,7 @@ __all__ = [
     "LoggedBlock",
     "PendingWrite",
     "default_request",
+    "describe_writes",
     "format_write",
     "load",
     "save",

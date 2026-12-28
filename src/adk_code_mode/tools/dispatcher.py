@@ -80,6 +80,8 @@ class DispatchResult:
     """A write held for approval: the code gets a placeholder for its result."""
     needs_approval: bool = False
     """The person must approve this pending write, rather than one before it."""
+    rejected: bool = False
+    """A write the person rejected: the code gets a placeholder that says so."""
 
 
 @dataclass(frozen=True)

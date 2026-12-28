@@ -1,13 +1,16 @@
 # SPDX-FileCopyrightText: 2025-present Agenta <hello@buildagenta.com>
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Placeholders for the results of writes that haven't run yet.
+"""Placeholders for the results of writes that haven't run.
 
 When a block's writes need approval, the host runs the block as a dry run first:
 reads run, and each write answers with a ``Placeholder``. Code can print one, or
 take a key or attribute of one to print, but passing one to a call or using one in
 a condition or loop raises ``PlaceholderError``. The block then fails, so a block
 only asks for approval when no call or branch depends on a write's result.
+
+That also means the block can run in full when the person rejects its writes, so a
+rejected write answers with a ``Placeholder`` too, which says so.
 """
 
 from __future__ import annotations
@@ -17,24 +20,24 @@ from typing import Any
 
 
 class PlaceholderError(BaseException):
-    """Raised when code uses a write's result before the write has run.
+    """Raised when code uses the result of a write that hasn't run.
 
     A ``BaseException`` so the code's own ``except Exception`` can't swallow it.
     """
 
 
 def rule_message(label: str) -> str:
-    """Explain the rule a block broke by using ``label`` before its write ran."""
+    """Explain the rule a block broke by using ``label``."""
     return (
-        f"{label} isn't available yet: this block's writes run only once the person "
-        "approves them. Code can print a write's result, but can't pass it to another "
-        "call or use it in a condition or loop. Move the calls that use it to the next "
-        "execute_code block."
+        f"{label} isn't available: a write has a result only once the person approves it "
+        "and it runs. Code can print this, but can't pass it to another call or use it in "
+        "a condition or loop. Unless the write was rejected, move the calls that use it to "
+        "the next execute_code block."
     )
 
 
 class Placeholder:
-    """Stands in for a write's result during a dry run."""
+    """Stands in for the result of a write that hasn't run."""
 
     __slots__ = ("_label",)
 

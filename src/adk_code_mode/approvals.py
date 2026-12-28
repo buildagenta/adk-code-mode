@@ -9,6 +9,9 @@ with a placeholder. A block with writes then asks the person once, through ADK's
 ``request_confirmation``, listing each write and its arguments. The run pauses
 there, so everything the run's blocks did is saved in session state.
 
+A write that doesn't need confirmation is held too when it comes after one that does,
+so they run in order. It isn't listed, and doesn't run if the person rejects the block.
+
 Once the person answers, ADK runs ``execute_code`` again with the same code. If they
 approved, the writes run in order from the list, stopping at the first failure. A
 fresh sandbox then replays the run's earlier blocks and this one with every call
@@ -19,8 +22,12 @@ real output. If they rejected, the replay answers each write with an error inste
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from typing import Any
+
+from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.tool_context import ToolContext
 
 from adk_code_mode.tools.dispatcher import DispatchResult, LoggedCall
 
@@ -36,7 +43,9 @@ REJECTED = DispatchResult(
 NOT_RUN = DispatchResult(
     ok=False,
     error_type="NotRun",
-    error_message="This write didn't run because an earlier write in the block failed.",
+    error_message=(
+        "This write didn't run because an earlier write in the block failed or was rejected."
+    ),
 )
 
 # Messages for the model
@@ -50,6 +59,27 @@ NOT_ASKED = (
     "writes once it finishes without an error."
 )
 NOTHING_WAITING = "This code has no writes waiting for approval, so nothing ran."
+
+
+@dataclass(frozen=True)
+class PendingWrite:
+    """One write waiting for the person's approval."""
+
+    tool: BaseTool
+    path: str
+    """The tool's dotted path in the sandbox, e.g. ``"issues.create"``."""
+    args: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ApprovalRequest:
+    """What a block asks the person with, through ADK's ``request_confirmation``."""
+
+    hint: str
+    payload: dict[str, Any]
+
+
+ApprovalRequestCallback = Callable[[ToolContext, list[PendingWrite]], Awaitable[ApprovalRequest]]
 
 
 @dataclass(frozen=True)
@@ -88,23 +118,23 @@ def load(saved: Any, call_id: str) -> list[LoggedBlock] | None:
     ]
 
 
-def hint(writes: list[LoggedCall]) -> str:
-    """Describe the writes for the person approving them."""
-    lines = [f"{index}. {format_write(call)}" for index, call in enumerate(writes, 1)]
-    return "\n".join(["Approve these writes?", *lines])
-
-
-def payload(writes: list[LoggedCall]) -> dict[str, Any]:
-    """List the writes for a client that renders its own approval."""
-    return {"writes": [{"tool": call.name, "args": call.args} for call in writes]}
-
-
-def format_write(call: LoggedCall) -> str:
-    """Render a write as a call, e.g. ``issues.create(title="Bug")``."""
-    args = ", ".join(
-        f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in call.args.items()
+async def default_request(tool_context: ToolContext, writes: list[PendingWrite]) -> ApprovalRequest:
+    """List each write as a call, with its arguments for clients that render their own approval."""
+    lines = [
+        f"{index}. {format_write(write.path, write.args)}" for index, write in enumerate(writes, 1)
+    ]
+    return ApprovalRequest(
+        hint="\n".join(["Approve these changes?", *lines]),
+        payload={"writes": [{"tool": write.path, "args": write.args} for write in writes]},
     )
-    return f"{call.name}({args})"
+
+
+def format_write(path: str, args: dict[str, Any]) -> str:
+    """Render a write as a call, e.g. ``issues.create(title="Bug")``."""
+    rendered = ", ".join(
+        f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in args.items()
+    )
+    return f"{path}({rendered})"
 
 
 __all__ = [
@@ -115,10 +145,12 @@ __all__ = [
     "STATE_KEY",
     "STILL_WAITING",
     "WAITING",
+    "ApprovalRequest",
+    "ApprovalRequestCallback",
     "LoggedBlock",
+    "PendingWrite",
+    "default_request",
     "format_write",
-    "hint",
     "load",
-    "payload",
     "save",
 ]

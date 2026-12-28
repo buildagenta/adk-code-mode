@@ -17,9 +17,10 @@ from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactServ
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.function_tool import FunctionTool
+from google.adk.tools.tool_context import ToolContext
 from google.genai import types as genai_types
 
-from adk_code_mode import ExecuteCodeTool
+from adk_code_mode import ApprovalRequest, ExecuteCodeTool, PendingWrite
 
 from ._fake_runtime import FakeRuntime
 from .test_agent_with_fake_llm import _execute_code_response, _FakeLlm, _text_response
@@ -48,11 +49,19 @@ class _Issues:
             self.created.append(title)
             return {"id": len(self.created)}
 
-        return [FunctionTool(list_issues), FunctionTool(create_issue, require_confirmation=True)]
+        def add_label(title: str) -> None:
+            """Add a label, which doesn't need confirmation."""
+            self.created.append(f"label {title}")
+
+        return [
+            FunctionTool(list_issues),
+            FunctionTool(create_issue, require_confirmation=True),
+            FunctionTool(add_label),
+        ]
 
 
 class _Chat:
-    def __init__(self, issues: _Issues, *blocks: str) -> None:
+    def __init__(self, issues: _Issues, *blocks: str, **options: Any) -> None:
         llm = _FakeLlm(
             responses=[
                 *(
@@ -65,7 +74,7 @@ class _Chat:
         agent = LlmAgent(
             name="agent",
             model=llm,
-            tools=[ExecuteCodeTool(tools=issues.tools(), backend=FakeRuntime())],
+            tools=[ExecuteCodeTool(tools=issues.tools(), backend=FakeRuntime(), **options)],
         )
         self.runner = Runner(
             app_name="app",
@@ -145,7 +154,7 @@ async def test_a_block_with_several_writes_asks_once_and_runs_them_as_shown() ->
             {"tool": "create_issue", "args": {"title": "B"}},
         ]
     }
-    assert 'create_issue(title="A")' in confirmation["hint"]
+    assert confirmation["hint"].startswith('Approve these changes?\n1. create_issue(title="A")')
     assert issues.created == []
     # The run pauses: the model isn't called again until the person answers.
     assert not any(part.text for event in events for part in event.content.parts)
@@ -227,7 +236,79 @@ async def test_writes_stop_at_the_first_failure() -> None:
     assert issues.created == []
     stdout = _last_result(events)["stdout"]
     assert "can't create A" in stdout
-    assert "NotRun: This write didn't run because an earlier write in the block failed." in stdout
+    assert "NotRun: This write didn't run because an earlier write in the block failed" in stdout
+
+
+_WRITES_THAT_DO_AND_DONT_ASK = (
+    "from tools import add_label, create_issue, list_issues\n"
+    "add_label(title='first')\n"
+    "create_issue(title='A')\n"
+    "print(len(list_issues()))\n"
+    "try:\n"
+    "    print(add_label(title='second'))\n"
+    "except Exception as error:\n"
+    "    print(error)\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_writes_after_one_that_waits_are_held_and_run_in_order() -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues, _WRITES_THAT_DO_AND_DONT_ASK, is_write=lambda tool: tool.name != "list_issues"
+    )
+
+    events = await chat.start()
+    (request,) = _confirmation_requests(events)
+    assert request.args is not None
+    # Only what needs approval is listed, and only what came before it has run.
+    assert request.args["toolConfirmation"]["payload"] == {
+        "writes": [{"tool": "create_issue", "args": {"title": "A"}}]
+    }
+    assert issues.created == ["label first"]
+    assert issues.reads == 1
+
+    await chat.answer(events, confirmed=True)
+    assert issues.created == ["label first", "A", "label second"]
+
+
+@pytest.mark.asyncio
+async def test_a_held_write_doesnt_run_when_the_one_before_it_is_rejected() -> None:
+    issues = _Issues()
+    code = _WRITES_THAT_DO_AND_DONT_ASK.replace(
+        "create_issue(title='A')\n",
+        "try:\n    create_issue(title='A')\nexcept Exception:\n    pass\n",
+    )
+    chat = _Chat(issues, code, is_write=lambda tool: tool.name != "list_issues")
+
+    events = await chat.answer(await chat.start(), confirmed=False)
+    assert issues.created == ["label first"]
+    assert "NotRun: This write didn't run" in _last_result(events)["stdout"]
+
+
+@pytest.mark.asyncio
+async def test_the_host_can_build_the_approval_request() -> None:
+    async def build(tool_context: ToolContext, writes: list[PendingWrite]) -> ApprovalRequest:
+        return ApprovalRequest(
+            hint="Create it?",
+            payload={
+                "writes": [[write.tool.description, write.path, write.args] for write in writes]
+            },
+        )
+
+    chat = _Chat(
+        _Issues(),
+        "from tools import create_issue\ncreate_issue(title='A')\n",
+        build_approval_request=build,
+    )
+
+    (request,) = _confirmation_requests(await chat.start())
+    assert request.args is not None
+    confirmation = request.args["toolConfirmation"]
+    assert confirmation["hint"] == "Create it?"
+    assert confirmation["payload"] == {
+        "writes": [["Create an issue.", "create_issue", {"title": "A"}]]
+    }
 
 
 @pytest.mark.asyncio

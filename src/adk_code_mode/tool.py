@@ -71,6 +71,7 @@ from adk_code_mode.tools.dispatcher import (
     Answers,
     DispatchResult,
     Dispatcher,
+    IsWriteCallback,
     LoggedCall,
     ToolCallCallback,
 )
@@ -252,6 +253,8 @@ class ExecuteCodeTool(BaseTool):
         session_idle_timeout_seconds: float = 600,
         on_artifacts_saved: ArtifactsSavedCallback | None = None,
         on_tool_call: ToolCallCallback | None = None,
+        is_write: IsWriteCallback | None = None,
+        build_approval_request: approvals.ApprovalRequestCallback = approvals.default_request,
     ) -> None:
         """Initializes the ExecuteCodeTool.
 
@@ -314,6 +317,13 @@ class ExecuteCodeTool(BaseTool):
             and for a failure its error type, message, and any HTTP status and
             body. Not the result itself. A call cancelled along with its block
             isn't reported. Hook errors are logged and swallowed.
+          is_write: Optional callback that says whether a tool changes anything. Once
+            a block has a write waiting for approval, its later calls to these tools
+            wait too, so they run in order. Only needed when some of them don't need
+            confirmation.
+          build_approval_request: Builds the ``hint`` and ``payload`` a block asks for
+            approval with. Receives the ``ToolContext`` and each write that needs
+            approval. Defaults to listing the calls.
         """
         super().__init__(
             name="execute_code",
@@ -354,6 +364,8 @@ class ExecuteCodeTool(BaseTool):
         self._session_idle_timeout_seconds = session_idle_timeout_seconds
         self._on_artifacts_saved = on_artifacts_saved
         self._on_tool_call = on_tool_call
+        self._is_write = is_write
+        self._build_approval_request = build_approval_request
 
         self._resolved_tools: _WeakContextCache[tuple[str, list[namespacing.NamespacedTool]]] = (
             _WeakContextCache()
@@ -481,9 +493,10 @@ class ExecuteCodeTool(BaseTool):
             turn.blocks.append(block)
             if block.writes and result.exit_code == 0 and not stopped:
                 turn.awaiting_approval = True
-                tool_context.request_confirmation(
-                    hint=approvals.hint(block.writes), payload=approvals.payload(block.writes)
+                request = await self._build_approval_request(
+                    tool_context, _needing_approval(block, turn.prepared.registry)
                 )
+                tool_context.request_confirmation(hint=request.hint, payload=request.payload)
                 tool_context.state[approvals.STATE_KEY] = approvals.save(execution_id, turn.blocks)
                 # Ends the run here. Otherwise ADK calls the model again before the answer.
                 tool_context.actions.skip_summarization = True
@@ -551,7 +564,10 @@ class ExecuteCodeTool(BaseTool):
         if confirmation is not None and confirmation.confirmed:
             results = await self._run_writes(prepared, tool_context, block.writes)
         else:
-            results = [approvals.REJECTED] * len(block.writes)
+            results = [
+                approvals.REJECTED if write.result.needs_approval else approvals.NOT_RUN
+                for write in block.writes
+            ]
         answered = iter(results)
         calls = [
             LoggedCall(name=call.name, args=call.args, result=next(answered))
@@ -722,6 +738,7 @@ class ExecuteCodeTool(BaseTool):
             execution_id=execution_id,
             per_tool_timeout_seconds=self._per_tool_timeout_seconds,
             on_tool_call=self._on_tool_call,
+            is_write=self._is_write,
             answers=answers,
         )
         stop = asyncio.Event()
@@ -975,6 +992,19 @@ def _execution_id(tool_context: ToolContext) -> str:
     return tool_context.function_call_id or tool_context._invocation_context.session.id
 
 
+def _needing_approval(
+    block: approvals.LoggedBlock, registry: namespacing.Registry
+) -> list[approvals.PendingWrite]:
+    pending: list[approvals.PendingWrite] = []
+    for call in block.writes:
+        if call.result.needs_approval:
+            tool = registry.resolve_call(call.name).resolved.tool
+            if isinstance(tool, ToolResultArtifactTool):
+                tool = tool.wrapped
+            pending.append(approvals.PendingWrite(tool=tool, path=call.name, args=call.args))
+    return pending
+
+
 def _result(stderr: str) -> dict[str, Any]:
     return {"stdout": "", "stderr": stderr, "output_files": []}
 
@@ -984,7 +1014,7 @@ def _replay_failed_result(
 ) -> dict[str, Any]:
     """Message the model when a block's writes were answered but its replay failed."""
     lines = [
-        f"- {approvals.format_write(write)}: "
+        f"- {approvals.format_write(write.name, write.args)}: "
         + ("ran" if result.ok else f"{result.error_type}: {result.error_message}")
         for write, result in zip(writes, results)
     ]

@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 from adk_code_mode.__about__ import __version__
+from adk_code_mode.approvals import ApprovalRequest, ApprovalRequestCallback, PendingWrite
 from adk_code_mode.runtime import (
     RemoteBackend,
     SandboxBackend,
@@ -9,7 +10,7 @@ from adk_code_mode.runtime import (
     UnsafeLocalDockerBackend,
 )
 from adk_code_mode.tool import ArtifactsSavedCallback, ExecuteCodeTool
-from adk_code_mode.tools.dispatcher import ToolCall, ToolCallCallback
+from adk_code_mode.tools.dispatcher import IsWriteCallback, ToolCall, ToolCallCallback
 from adk_code_mode.tool_result_artifacts import (
     TOOL_RESULT_DESCRIPTION_KEY,
     TOOL_RESULT_FILENAME_KEY,
@@ -20,8 +21,12 @@ from adk_code_mode.tool_result_artifacts import (
 )
 
 __all__ = [
+    "ApprovalRequest",
+    "ApprovalRequestCallback",
     "ArtifactsSavedCallback",
     "ExecuteCodeTool",
+    "IsWriteCallback",
+    "PendingWrite",
     "RemoteBackend",
     "SandboxBackend",
     "SandboxSession",

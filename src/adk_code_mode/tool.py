@@ -485,6 +485,8 @@ class ExecuteCodeTool(BaseTool):
                     hint=approvals.hint(block.writes), payload=approvals.payload(block.writes)
                 )
                 tool_context.state[approvals.STATE_KEY] = approvals.save(execution_id, turn.blocks)
+                # Ends the run here. Otherwise ADK calls the model again before the answer.
+                tool_context.actions.skip_summarization = True
                 return _result(approvals.WAITING)
 
             output_files = turn.workspace.collect_outputs()

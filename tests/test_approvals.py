@@ -147,6 +147,8 @@ async def test_a_block_with_several_writes_asks_once_and_runs_them_as_shown() ->
     }
     assert 'create_issue(title="A")' in confirmation["hint"]
     assert issues.created == []
+    # The run pauses: the model isn't called again until the person answers.
+    assert not any(part.text for event in events for part in event.content.parts)
 
     events = await chat.answer(events, confirmed=True)
     assert issues.created == ["A", "B"]

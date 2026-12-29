@@ -305,16 +305,16 @@ A sandbox container is held open for one **turn** (one ADK invocation) and reuse
 
 ### Writes and approvals
 
-A call is a write when its tool needs confirmation: `FunctionTool(..., require_confirmation=True)`, an `McpToolset` with `require_confirmation`, or any tool whose `check_require_confirmation` returns `True` for the call. A write can't pause a running block, so every block runs as a dry run first:
+A call is a write when its tool needs confirmation, even if it only reads: `FunctionTool(..., require_confirmation=True)`, an `McpToolset` with `require_confirmation`, or any tool whose `check_require_confirmation` returns `True` for the call. A write can't pause a running block, so every block runs as a dry run first:
 
-1. **Dry run.** Reads run. Each write is recorded and returns a placeholder. Code can print a placeholder, or a key or attribute of one, but passing one to another call or using one in a condition or loop fails the block, and the error tells the model to move those calls to the next block. A block that fails or times out doesn't ask, and the writes it was holding don't run.
+1. **Dry run.** Other calls run, and code can use their results. Each write is recorded and returns a placeholder. Code can print a placeholder, or a key or attribute of one, but passing one to another call or using one in a condition or loop fails the block, and the error tells the model to move those calls to the next block. A block that fails or times out doesn't ask, and the writes it was holding don't run.
 2. **One approval per block.** A block with writes asks once, through ADK's `request_confirmation`. The confirmation's `hint` lists each write as a call, and its `payload` is `{"writes": [{"tool": "issues.create", "args": {...}}]}` for clients that render their own approval. Pass `build_approval_request` to build both yourself, e.g. to describe each write in words. The run pauses there, and everything the run's blocks did is saved in session state, including what their reads returned, so don't send that state to a client or accept it from one.
 3. **Approve.** ADK runs `execute_code` again with the person's answer. A fresh sandbox replays the run's earlier blocks with every call answered from the log, to rebuild the code's variables. The writes then run from the list exactly as shown, through the usual callbacks with `tool_context.tool_confirmation` set, stopping at the first failure. Last, this block is replayed the same way, so the model gets the real output.
 4. **Reject.** The same happens, except the listed writes don't run and each returns a placeholder that says it was rejected. The rest of the block runs: the dry run showed that nothing in it depends on a write's result.
 
 When a write didn't run or failed, or the replay did, the result lists each write that was waiting and what happened to it.
 
-If some of your tools write without needing confirmation, pass `is_write` to say which. Once a block has a write waiting for approval, its later calls to those tools wait too, so the block's writes stay in order. They aren't listed in the approval, and run whatever the person answers.
+If some of your tools write without needing confirmation, pass `is_write` to say which. Once a block has a write waiting for approval, its later calls to those tools wait too, so the block's writes stay in order, and code can't use their results until the next block. They aren't listed in the approval, and run whatever the person answers.
 
 Before-tool callbacks run for a write in the dry run as well as when it runs, as they do in ADK's own confirmation flow, so a callback can refuse a write before the person is asked.
 
@@ -345,14 +345,15 @@ calls within the same turn and reset on the next turn. Every file the code write
 the working directory, and every tool's result, is saved as an artifact; use
 `load_artifact` (imported the same way) to read one in a later turn. Tool calls that
 call APIs raise HTTP errors as `HTTPStatusError` (with `status_code` and `body`);
-other failures raise `ToolError`. Import both from `tools`. Some calls are writes the
-person must approve. A block that makes writes runs first with each write returning a
-placeholder; the person then approves or rejects all of the block's writes at once, and
-the block runs again with their real results. Rejected writes don't run, but the rest of
-the block does. Code can print a write's result, but passing it to another call or using
-it in a condition or loop fails the block, so make calls that need a write's result in
-the next block. Reads run before the block's writes, so check what a write changed in
-the next block too. Each call can run for up to 60s.
+other failures raise `ToolError`. Import both from `tools`. Some calls need the person's
+approval: usually ones that change something, but sometimes reads too. A block that
+makes any runs first with each one returning a placeholder; the person then approves or
+rejects them all at once, and the block runs again with their real results. Rejected
+calls don't run, but the rest of the block does. Code can print a placeholder, but
+passing it to another call or using it in a condition or loop fails the block, so make
+calls that need its result in the next block. Reads that don't need approval run before
+the waiting calls, so check what a change did in the next block too. Each call can run
+for up to 60s.
 ~~~
 
 With `append_code_mode_metadata_to_system_instruction` disabled that middle sentence is replaced by the discovery text the pointer tier uses (see [Fitting the budget](#fitting-the-budget)), so the description never points at a section that wasn't appended. With `save_tool_results_as_artifacts=False` the description drops "and every tool's result", and with `include_artifact_tools=False` it drops the `load_artifact` clause. The last sentence follows `timeout_seconds` and is left out when it's `None`.

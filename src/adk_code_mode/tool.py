@@ -156,14 +156,14 @@ _DESCRIPTION_ERRORS = (
 )
 
 _DESCRIPTION_WRITES = (
-    " Some calls are writes the person must approve. A block that makes writes runs "
-    "first with each write returning a placeholder; the person then approves or "
-    "rejects all of the block's writes at once, and the block runs again with their "
-    "real results. Rejected writes don't run, but the rest of the block does. Code can "
-    "print a write's result, but passing it to another call or using it in a condition "
-    "or loop fails the block, so make calls that need a write's result in the next "
-    "block. Reads run before the block's writes, so check what a write changed in the "
-    "next block too."
+    " Some calls need the person's approval: usually ones that change something, but "
+    "sometimes reads too. A block that makes any runs first with each one returning a "
+    "placeholder; the person then approves or rejects them all at once, and the block "
+    "runs again with their real results. Rejected calls don't run, but the rest of the "
+    "block does. Code can print a placeholder, but passing it to another call or using "
+    "it in a condition or loop fails the block, so make calls that need its result in "
+    "the next block. Reads that don't need approval run before the waiting calls, so "
+    "check what a change did in the next block too."
 )
 
 

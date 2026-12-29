@@ -3,14 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Approvals for code blocks that make writes.
 
-A write is a call whose tool needs confirmation (``check_require_confirmation``).
-Every block runs as a dry run first: reads run, and each write is held and answers
+A write is a call whose tool needs confirmation (``check_require_confirmation``), even
+one that only reads, so the model is told about calls that need approval, not writes.
+Every block runs as a dry run first: other calls run, and each write is held and answers
 with a placeholder. A block with writes then asks the person once, through ADK's
 ``request_confirmation``, listing each write and its arguments. The run pauses
 there, so everything the run's blocks did is saved in session state.
 
-A write that doesn't need confirmation is held too when it comes after one that does,
-so they run in order. It isn't listed, and runs whatever the person answers.
+A change that doesn't need confirmation (``is_write``) is held too when it comes after a
+write that does, so they run in order. It isn't listed, and runs whatever the person answers.
 
 Once the person answers, ADK runs ``execute_code`` again with the same code. A fresh
 sandbox replays the run's earlier blocks with every call answered from the log, to
@@ -40,36 +41,36 @@ STATE_KEY = "adk_code_mode:approval"
 REJECTED = DispatchResult(
     ok=False,
     error_type="Rejected",
-    error_message="The person rejected this write, so it didn't run.",
+    error_message="The person rejected this call, so it didn't run.",
     rejected=True,
 )
 NOT_RUN = DispatchResult(
     ok=False,
     error_type="NotRun",
-    error_message="This write didn't run because an earlier write in the block failed.",
+    error_message="This call didn't run because an earlier one in the block failed.",
 )
 
 # Messages for the model
-WAITING = "This block's writes are waiting for the person's approval."
+WAITING = "This block has calls waiting for the person's approval."
 STILL_WAITING = (
-    "An earlier block's writes are waiting for the person's approval. Wait for their "
-    "answer before running more code."
+    "An earlier block has calls waiting for the person's approval. Wait for their answer "
+    "before running more code."
 )
-NOTHING_WAITING = "This code has no writes waiting for approval, so nothing ran."
+NOTHING_WAITING = "This code has no calls waiting for approval, so nothing ran."
 NOT_REBUILT = (
-    "The sandbox failed before this block's writes ran, so none of them did, and the "
-    "variables from earlier blocks are lost. You can run the code again."
+    "The sandbox failed before this block's waiting calls ran, so none of them did, and "
+    "the variables from earlier blocks are lost. You can run the code again."
 )
 
 # Headings for the model, each above a list of a block's held writes
 NOT_ASKED = (
-    "The person is only asked to approve a block's writes once it finishes without an "
+    "The person is only asked to approve a block's calls once it finishes without an "
     "error, so these didn't run:"
 )
-ANSWERED = "What happened to the writes that waited for the person's approval:"
+ANSWERED = "What happened to the calls that waited for the person's approval:"
 OUTPUT_LOST = (
     "The person answered, but the sandbox failed while running the code again, so its "
-    "output and variables are lost. Don't run the code again. What happened to its writes:"
+    "output and variables are lost. Don't run the code again. What happened to its calls:"
 )
 
 

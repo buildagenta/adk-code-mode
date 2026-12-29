@@ -32,10 +32,11 @@ _CONFIRMATION = "adk_request_confirmation"
 class _Issues:
     """A fake issue tracker: one read, one write that needs confirmation."""
 
-    def __init__(self, *, failing_title: str | None = None) -> None:
+    def __init__(self, *, failing_title: str | None = None, confirm_reads: bool = False) -> None:
         self.created: list[str] = []
         self.reads = 0
         self._failing_title = failing_title
+        self._confirm_reads = confirm_reads
 
     def tools(self) -> list[FunctionTool]:
         def list_issues() -> list[str]:
@@ -55,7 +56,7 @@ class _Issues:
             self.created.append(f"label {title}")
 
         return [
-            FunctionTool(list_issues),
+            FunctionTool(list_issues, require_confirmation=self._confirm_reads),
             FunctionTool(create_issue, require_confirmation=True),
             FunctionTool(add_label),
         ]
@@ -227,7 +228,7 @@ async def test_writes_stop_at_the_first_failure() -> None:
     assert issues.created == []
     stdout = _last_result(events)["stdout"]
     assert "can't create A" in stdout
-    assert "NotRun: This write didn't run because an earlier write in the block failed" in stdout
+    assert "NotRun: This call didn't run because an earlier one in the block failed" in stdout
 
 
 # Everything but the read is a write, and only `create_issue` needs approval.
@@ -265,6 +266,32 @@ async def test_writes_after_one_that_waits_are_held_and_run_in_order() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_read_that_needs_approval_waits_and_the_next_block_can_use_it() -> None:
+    issues = _Issues(confirm_reads=True)
+    chat = _Chat(
+        issues,
+        "from tools import add_label, list_issues\n"
+        "add_label(title='first')\n"
+        "found = list_issues()\n"
+        "print(found)\n",
+        "for title in found:\n    add_label(title=title)\n",
+        **_WRITES,
+    )
+
+    events = await chat.start()
+    (request,) = _confirmation_requests(events)
+    assert request.args is not None
+    assert request.args["toolConfirmation"]["payload"] == {
+        "writes": [{"tool": "list_issues", "args": {}}]
+    }
+    assert issues.reads == 0
+
+    await chat.answer(events, confirmed=True)
+    assert issues.reads == 1
+    assert issues.created == ["label first", "label label first"]
+
+
+@pytest.mark.asyncio
 async def test_rejecting_skips_only_the_listed_writes() -> None:
     issues = _Issues()
     chat = _Chat(issues, _WRITES_THAT_DO_AND_DONT_ASK, **_WRITES)
@@ -274,8 +301,8 @@ async def test_rejecting_skips_only_the_listed_writes() -> None:
     result = _last_result(events)
     assert result["stdout"] == "<create_issue #1 was rejected>\n1\nfinished\n"
     assert result["stderr"] == (
-        "What happened to the writes that waited for the person's approval:\n"
-        '- create_issue(title="A"): Rejected: The person rejected this write, so it didn\'t run.\n'
+        "What happened to the calls that waited for the person's approval:\n"
+        '- create_issue(title="A"): Rejected: The person rejected this call, so it didn\'t run.\n'
         '- add_label(title="second"): ran'
     )
 
@@ -349,7 +376,7 @@ async def test_writes_dont_run_when_the_sandbox_fails_before_them(tmp_path: Path
 
     events = await chat.answer(await chat.start(), confirmed=True)
     assert issues.created == []
-    assert "before this block's writes ran" in _last_result(events)["stderr"]
+    assert "before this block's waiting calls ran" in _last_result(events)["stderr"]
 
 
 @pytest.mark.asyncio

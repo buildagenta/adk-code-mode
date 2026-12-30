@@ -22,11 +22,11 @@ import itertools
 import json
 import keyword
 import re
-import textwrap
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from adk_code_mode.mcp_results import response_schema
+from adk_code_mode.tool_details import describe, parameter_keywords
 from adk_code_mode.tool_result_artifacts import ToolResultArtifactTool
 from adk_code_mode.tools.namespacing import NamespacedTool, PythonNameCollisionError
 
@@ -252,6 +252,15 @@ def _merge_schema(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]
     return out
 
 
+def _with_keywords(schema: dict[str, Any], keywords: dict[str, Any]) -> dict[str, Any]:
+    """``schema`` with ``keywords`` set, adding to its examples rather than replacing them."""
+    known = [*(schema.get("examples") or []), schema.get("example")]
+    examples = [value for value in keywords.get("examples", []) if value not in known]
+    merged = {**schema, **keywords}
+    merged["examples"] = [*(schema.get("examples") or []), *examples]
+    return merged
+
+
 def _schema_to_type(schema: Any) -> str:
     """Convert a JSON-Schema fragment to a Python type expression (PEP 604).
 
@@ -402,7 +411,7 @@ def _format_docstring(
 ) -> str:
     lines: list[str] = []
     summary = (description or "").strip() or "Call the tool."
-    lines.extend(textwrap.wrap(summary, width=88) or [summary])
+    lines.extend(line.rstrip() for line in summary.splitlines())
     if param_details:
         lines.extend(["", "Args:"])
         for name, details in param_details:
@@ -836,6 +845,9 @@ def _render_tool(nt: NamespacedTool, types: _ModuleTypes) -> RenderedTool:
     required = set(schema.get("required") or [])
     ordered = sorted(props.items(), key=lambda kv: (kv[0] not in required, kv[0]))
 
+    tool = nt.resolved.tool
+    inner = tool._wrapped if isinstance(tool, ToolResultArtifactTool) else tool
+    keywords = parameter_keywords(inner)
     defs = _definitions(schema)
     params: list[RenderedParam] = []
     param_details: list[tuple[str, str]] = []
@@ -852,6 +864,8 @@ def _render_tool(nt: NamespacedTool, types: _ModuleTypes) -> RenderedTool:
                 "of the tool parameters so the generated stub signature is unambiguous."
             )
         seen_param_names[py_name] = raw_name
+        if raw_name in keywords:
+            subschema = _with_keywords(subschema, keywords[raw_name])
         short, parent = _pascal(raw_name), _pascal(nt.attribute)
         type_expr = types.type_of(subschema, short=short, parent=parent, defs=defs)
         default = _python_default(_effective_schema(subschema, defs))
@@ -868,15 +882,14 @@ def _render_tool(nt: NamespacedTool, types: _ModuleTypes) -> RenderedTool:
         details = types.details(
             subschema, names=f"{short} {type_expr}", short=short, parent=parent, defs=defs
         )
-        param_details.append((py_name, details))
+        if details:
+            param_details.append((py_name, details))
 
     description = ""
     if declaration is not None and declaration.description:
         description = declaration.description
-    elif nt.resolved.tool.description:
-        description = nt.resolved.tool.description
-    tool = nt.resolved.tool
-    inner = tool._wrapped if isinstance(tool, ToolResultArtifactTool) else tool
+    elif tool.description:
+        description = tool.description
     response = response_schema(inner) or getattr(declaration, "response_json_schema", None)
     return_type = "Any"
     returns = ""
@@ -893,7 +906,7 @@ def _render_tool(nt: NamespacedTool, types: _ModuleTypes) -> RenderedTool:
         dotted_path=nt.dotted_path,
         namespace=nt.namespace,
         docstring=_format_docstring(
-            description=description, param_details=param_details, returns=returns
+            description=describe(inner, description), param_details=param_details, returns=returns
         ),
         params=tuple(params),
         return_type=return_type,

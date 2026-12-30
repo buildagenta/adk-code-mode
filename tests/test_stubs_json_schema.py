@@ -186,8 +186,8 @@ class TestValidationVocabularyObject:
                 }
             }
         )
-        assert "from: str (required)" in source
-        assert "to: str" in source
+        assert "'from': 'str'," in source
+        assert "'to': 'NotRequired[str]'," in source
 
     def test_required_at_the_top_level_drops_the_optional_sentinel(self) -> None:
         source = _render({"a": {"type": "string"}, "b": {"type": "string"}}, required=["a"])
@@ -225,18 +225,17 @@ class TestApplicatorVocabulary:
                 }
             }
         )
-        assert "timeRange: dict[str, Any]" in source
-        assert "from: str" in source
+        assert "conditions: Conditions" in source
+        assert "timeRange: TimeRange" in source
+        assert "'from': 'str'" in source
 
-    def test_prefix_items_becomes_a_tuple(self) -> None:
+    def test_prefix_items_lists_each_slot(self) -> None:
         source = _render(
             {"pair": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}]}},
             required=["pair"],
         )
-        assert "pair: tuple[str, int]" in source
-        # Primitive slots are already in the type; don't repeat them.
-        assert "[0]:" not in source
-        assert "[1]:" not in source
+        assert "pair: list[str | int]" in source
+        assert "[0]: str, [1]: int" in source
 
     def test_prefix_items_object_slots_expand_their_properties(self) -> None:
         source = _render(
@@ -258,11 +257,9 @@ class TestApplicatorVocabulary:
             },
             required=["pair"],
         )
-        assert "pair: tuple[str, dict[str, Any]]" in source
-        assert "[1]: dict[str, Any]" in source
-        assert "lat: float (required)" in source
-        assert "lng: float (required)" in source
-        assert "[0]:" not in source
+        assert "pair: list[str | PairItem]" in source
+        assert "[0]: str, [1]: PairItem" in source
+        assert "class PairItem(TypedDict):\n    lat: float\n    lng: float" in source
 
     def test_additional_properties_schema_types_an_open_map(self) -> None:
         source = _render(
@@ -286,6 +283,22 @@ class TestApplicatorVocabulary:
     def test_pattern_properties_keys_are_stated(self) -> None:
         source = _render({"env": {"type": "object", "patternProperties": {"^[A-Z_]+$": {}}}})
         assert "keys matching ^[A-Z_]+$: Any" in source
+
+    def test_objects_under_untyped_keys_keep_their_fields(self) -> None:
+        value = {"type": "object", "properties": {"port": {"type": "integer"}}}
+        source = _render(
+            {
+                "servers": {"type": "object", "patternProperties": {"^srv": value}},
+                "config": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "additionalProperties": value,
+                },
+            }
+        )
+        fields = '{"type": "object", "properties": {"port": {"type": "integer"}}}'
+        assert f"keys matching ^srv: {fields}" in source
+        assert f"other keys: {fields}" in source
 
     def test_allof_wrapped_ref_keeps_description_and_properties(self) -> None:
         """OpenAPI 3.0 spells a nullable `$ref` this way; the wrapper must not
@@ -327,8 +340,7 @@ class TestApplicatorVocabulary:
                 }
             }
         )
-        assert "limit: int (required)" in source
-        assert "cursor: str (required)" in source
+        assert "class Page(TypedDict):\n    limit: int\n    cursor: str" in source
 
     def test_anyof_becomes_a_union_and_a_lone_branch_is_folded(self) -> None:
         source = _render(
@@ -341,14 +353,11 @@ class TestApplicatorVocabulary:
         assert "many: str | int" in source
         assert "one: str" in source
         assert "Only branch." in source
-        # Primitive unions belong in the type expression, not a second listing.
-        assert "-- or --" not in source
 
     def test_oneof_object_branches_expand_their_properties(self) -> None:
         """A discriminator union has no `properties` at the `oneOf` itself.
 
-        Folding only the single-branch case leaves `list[dict[str, Any]]` with
-        an empty docstring — the shape of `create_agent(tools=...)`.
+        Each branch is a class of its own, with its details under the class's name.
         """
         source = _render(
             {
@@ -402,18 +411,14 @@ class TestApplicatorVocabulary:
             },
             required=["tools"],
         )
-        assert "tools: list[dict[str, Any]]" in source
-        assert "(type=openapi) (no other keys)" in source
-        assert "specUrl: str (required)" in source
-        assert "operationOverrides: list[dict[str, Any]]" in source
-        assert "-- or --" in source
-        assert "(type=mcp) (no other keys)" in source
-        assert "url: str (required)" in source
-        assert "toolOverrides: list[dict[str, Any]]" in source
-        assert "sourceId: str (required)" in source
-        assert "enabled: bool (required)" in source
+        assert "tools: list[ToolsItem | OpToolsItem]" in source
+        assert "ToolsItem: (no other keys), OpToolsItem: (no other keys)" in source
+        assert "type: Literal['openapi']\n    specUrl: str\n" in source
+        assert "operationOverrides: NotRequired[list[OperationOverridesItem]]" in source
+        assert "type: Literal['mcp']\n    url: str\n" in source
+        assert "sourceId: str\n    enabled: bool" in source
 
-    def test_oneof_uses_discriminator_property_for_the_branch_tag(self) -> None:
+    def test_oneof_branches_show_their_discriminator_value(self) -> None:
         source = _render(
             {
                 "tool": {
@@ -437,10 +442,8 @@ class TestApplicatorVocabulary:
                 }
             }
         )
-        assert "(kind=http)" in source
-        assert "(kind=stdio)" in source
-        assert "path: str" in source
-        assert "command: str" in source
+        assert "# (const=http)\n    kind: Any\n    path: str" in source
+        assert "# (const=stdio)\n    kind: Any\n    command: str" in source
 
     def test_parent_required_applies_to_oneof_branch_properties(self) -> None:
         source = _render(
@@ -460,8 +463,8 @@ class TestApplicatorVocabulary:
                 }
             }
         )
-        assert "value: str (required)" in source
-        assert "value: int (required)" in source
+        assert "class Target(TypedDict):\n    value: str" in source
+        assert "class OpTarget(TypedDict):\n    value: int" in source
 
     def test_oneof_branch_prose_is_preserved(self) -> None:
         source = _render(
@@ -476,16 +479,16 @@ class TestApplicatorVocabulary:
                         {
                             "type": "object",
                             "description": "Phone target.",
-                            "properties": {"value": {"type": "string"}},
+                            "properties": {"value": {"type": "integer"}},
                         },
                     ],
                 }
             }
         )
-        assert "Email target" in source
-        assert "Phone target." in source
+        assert "target: EmailTarget | Target | None" in source
+        assert "Target: Phone target." in source
 
-    def test_shared_properties_are_listed_before_oneof_branches(self) -> None:
+    def test_shared_properties_join_each_oneof_branch(self) -> None:
         source = _render(
             {
                 "payment": {
@@ -510,16 +513,12 @@ class TestApplicatorVocabulary:
                 }
             }
         )
-        assert "id: str (required)" in source
-        assert "(type=card)" in source
-        assert "cardNumber: str" in source
-        assert "(type=bank)" in source
-        assert "iban: str" in source
-        id_at = source.index("id: str (required)")
-        card_at = source.index("(type=card)")
-        or_at = source.index("-- or --")
-        bank_at = source.index("(type=bank)")
-        assert id_at < card_at < or_at < bank_at
+        for kind, field in (("card", "cardNumber"), ("bank", "iban")):
+            assert (
+                "    id: str\n"
+                f"    type: NotRequired[Literal['{kind}']]\n"
+                f"    {field}: NotRequired[str]"
+            ) in source
 
 
 class TestMetaDataVocabulary:
@@ -536,7 +535,7 @@ class TestMetaDataVocabulary:
 
     def test_default_is_documented_rather_than_baked_into_the_signature(self) -> None:
         source = _render({"expand": {"type": "boolean", "default": False}})
-        assert "(default: False)" in source
+        assert "(default=false)" in source
         assert "expand: bool = False" not in source
 
     def test_nested_default_reaches_the_docstring(self) -> None:
@@ -645,7 +644,7 @@ class TestEveryKeywordReachesTheStub:
         ),
         "prefixItems": (
             {"type": "array", "prefixItems": [{"type": "string", "description": "marker"}]},
-            "[0]: marker",
+            "[0]: str: marker",
         ),
         "patternProperties": (
             {"type": "object", "patternProperties": {"^x": {"type": "string"}}},

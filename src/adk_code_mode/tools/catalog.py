@@ -5,7 +5,7 @@
 
 The catalog is grouped by module: ``# tools.<namespace>`` sections (sorted),
 then ``# tools`` for any top-level tools. Each section opens with an import
-line, then the ``TypedDict`` classes its functions return, then ``.pyi``-style
+line, then the ``TypedDict`` classes its functions take and return, then ``.pyi``-style
 function definitions (signature + docstring + ``...`` body).
 ``adk_code_mode.metadata`` wraps the result in a ``<tools-package>`` tag inside
 the ``<code-mode>`` block; this module returns just the inner content.
@@ -42,7 +42,7 @@ def render_catalog(namespaced: list[NamespacedTool], *, detail: Detail = "full")
 
     Namespaced sections come first in namespace-sorted order, then top-level
     tools. Tools within a section are sorted by attribute name for
-    determinism. A section defines its tools' ``TypedDict`` return types,
+    determinism. A section defines its tools' ``TypedDict`` types,
     shared by shape, once ahead of their signatures. Class names are unique
     across sections, since the catalog reads as one Python block.
 

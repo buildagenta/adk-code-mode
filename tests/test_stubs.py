@@ -197,7 +197,7 @@ def test_render_tool_optional_with_default_is_conditional_and_documented() -> No
     assert "expand: bool = False" not in source
     assert "if expand is not _MISSING:" in source
     assert "_args['expand'] = expand" in source
-    assert "(default: False)" in source
+    assert "(default=false)" in source
 
 
 def test_render_tool_sanitises_keyword_parameter_names() -> None:
@@ -279,8 +279,7 @@ def test_rendered_tool_catalog_signature_uses_ellipsis() -> None:
 
 
 def test_render_tool_expands_nested_object_properties() -> None:
-    """An object parameter can only ever be typed ``dict[str, Any]``, so its keys
-    reach the model through the docstring or not at all."""
+    """An object parameter's keys reach the model as a ``TypedDict``."""
     tool = _SchemaTool(
         "create_rule",
         description="Create a rule.",
@@ -310,12 +309,13 @@ def test_render_tool_expands_nested_object_properties() -> None:
     )
     ns = _build([(tool, None)])
     source = _stub_source(ns[0])
-    assert "conditions: dict[str, Any] | None" in source
-    assert "daysOfWeek: list[int] - Days of the week (1=Monday, 7=Sunday)." in source
-    assert "items: (minimum=1, maximum=7)" in source
-    assert "timeRange: dict[str, Any]" in source
-    assert "from: str (example=18:00)" in source
-    assert "to: str" in source
+    assert "conditions: Conditions | None" in source
+    assert (
+        "    # Days of the week (1=Monday, 7=Sunday). (items: (minimum=1, maximum=7))\n"
+        "    daysOfWeek: list[int]\n"
+        "    timeRange: TimeRange"
+    ) in source
+    assert "    # (example=18:00)\n    'from': 'str',\n    'to': 'str'," in source
 
 
 def test_render_tool_documents_validation_keywords() -> None:
@@ -395,7 +395,7 @@ def test_render_tool_normalises_gemini_schema_casing() -> None:
     source = _stub_source(ns[0])
     assert "label: str | None" in source
     assert "maxLength=255" in source
-    assert "count: int (minimum=1)" in source
+    assert "# (minimum=1)\n    count: int" in source
 
 
 def test_render_tool_stops_recursing_on_self_referential_schema() -> None:
@@ -408,7 +408,103 @@ def test_render_tool_stops_recursing_on_self_referential_schema() -> None:
     ns = _build([(tool, None)])
     source = _stub_source(ns[0])
     assert "root: A tree node." in source
-    assert source.count("child: dict[str, Any]") == stubs._MAX_SCHEMA_DEPTH
+    assert source.count("(TypedDict") == stubs._MAX_SCHEMA_DEPTH
+
+
+_ADDRESS: dict[str, object] = {
+    "type": "object",
+    "properties": {"street": {"type": "string", "description": "House number and street."}},
+    "required": ["street"],
+}
+
+
+def test_mcp_parameters_follow_refs_to_the_same_class_as_responses() -> None:
+    """MCP servers send `$ref`s as they are; ADK doesn't expand them."""
+    schema = {
+        "type": "object",
+        "properties": {"address": {"$ref": "#/$defs/Address", "description": "Where to deliver."}},
+        "required": ["address"],
+        "$defs": {"Address": _ADDRESS},
+    }
+    tool = McpTool(
+        mcp_tool=McpToolSpec(
+            name="move_order", description="Move.", input_schema=schema, output_schema=schema
+        ),
+        mcp_session_manager=MagicMock(),
+    )
+    rt = stubs.render_tool(_build([(tool, None)])[0])
+    source = stubs.render_tool_source(rt)
+    assert rt.signature_for("stub") == "def move_order(address: Address) -> MoveOrderResponse:"
+    assert "address: Where to deliver." in source
+    assert "# House number and street.\n    street: str" in source
+    assert source.count("class Address(") == 1
+
+
+def test_mutually_recursive_refs_define_each_class_once() -> None:
+    names = [f"Node{letter}" for letter in "ABCDEFGHIJKL"]
+    refs = [{"$ref": f"#/$defs/{name}"} for name in names]
+    node = {
+        "type": "object",
+        "properties": {"any": {"type": "array", "items": {"anyOf": refs}}, "next": refs[0]},
+    }
+    tool = _SchemaTool(
+        "walk",
+        description="Walk.",
+        schema={
+            "type": "object",
+            "properties": {"root": refs[0]},
+            "$defs": {name: {**node, "description": name} for name in names},
+        },
+    )
+    source = _stub_source(_build([(tool, None)])[0])
+    assert source.count("(TypedDict") == len(names)
+    assert f"    any: list[{' | '.join(names)}]" in source
+    # Each label names a class the stub defines.
+    assert "(NodeA: NodeA, NodeB: NodeB, NodeC: NodeC, " in source
+
+
+def test_refs_nested_past_the_depth_limit_keep_their_types() -> None:
+    depth = stubs._MAX_SCHEMA_DEPTH + 4
+    defs: dict[str, object] = {
+        f"Level{n}": {"type": "object", "properties": {"next": {"$ref": f"#/$defs/Level{n + 1}"}}}
+        for n in range(depth)
+    }
+    defs[f"Level{depth}"] = {"type": "object", "properties": {"end": {"type": "string"}}}
+    tool = _SchemaTool(
+        "walk",
+        description="Walk.",
+        schema={
+            "type": "object",
+            "properties": {"root": {"$ref": "#/$defs/Level0"}},
+            "$defs": defs,
+        },
+    )
+    source = _stub_source(_build([(tool, None)])[0])
+    assert "end: str" in source
+
+
+def test_allof_refs_combine_their_fields() -> None:
+    defs: dict[str, object] = {
+        "Address": _ADDRESS,
+        "Contact": {"type": "object", "properties": {"phone": {"type": "string"}}},
+    }
+    refs = [{"$ref": "#/$defs/Address"}, {"$ref": "#/$defs/Contact"}]
+    tool = _SchemaTool(
+        "ship",
+        description="Ship.",
+        schema={
+            "type": "object",
+            "properties": {
+                "both": {"allOf": refs},
+                "extended": {"allOf": refs[:1], "properties": {"floor": {"type": "integer"}}},
+                "loop": {"$ref": "#/$defs/Loop"},
+            },
+            "$defs": {**defs, "Loop": {"allOf": [{"$ref": "#/$defs/Loop"}, {"type": "object"}]}},
+        },
+    )
+    source = _stub_source(_build([(tool, None)])[0])
+    assert "    street: str\n    phone: NotRequired[str]" in source
+    assert "    street: str\n    floor: NotRequired[int]" in source
 
 
 _NASTY = (
@@ -541,6 +637,7 @@ def test_mcp_output_schema_becomes_typed_dict_return_type() -> None:
         "    totals: dict[str, int]\n"
         "    cursor: str | None\n"
         "    raw: Any\n"
+        "    # ([0]: str, [1]: int)\n"
         "    pair: list[str | int]",
         "BookingsItem = TypedDict('BookingsItem', {\n"
         "    'id': 'str',\n"

@@ -7,8 +7,8 @@ Each stub is a real ``.py`` file the sandbox writes into ``/tools/``. The
 function body is a single delegation into the host via the RPC client, so the
 generated file is small and robust. Parameter types come from the tool's
 JSON Schema (``BaseTool._get_declaration().parameters_json_schema``); the return
-type comes from ``response_json_schema`` (an MCP tool's ``outputSchema``), with
-objects rendered as ``TypedDict`` classes shared by the tools of one module.
+type comes from ``response_json_schema`` (an MCP tool's ``outputSchema``). Objects
+in either become ``TypedDict`` classes shared by the tools of one module.
 
 ``render_tool`` returns a structured ``RenderedTool``; ``render_tool_source``
 turns one into the on-disk ``.py`` stub. The catalog renderer (in
@@ -70,7 +70,6 @@ _RENDERED_ELSEWHERE = frozenset(
         "discriminator",
         "title",
         "description",
-        "default",
         "examples",
         "dependentRequired",
         "deprecated",
@@ -139,7 +138,7 @@ def _schema_dict_from_declaration(declaration: Any) -> dict[str, Any]:
     return {}
 
 
-def _effective_schema(schema: Any) -> dict[str, Any]:
+def _effective_schema(schema: Any, defs: dict[str, Any] | None = None) -> dict[str, Any]:
     """Normalise a schema fragment to plain JSON Schema and flatten ``allOf``.
 
     Two shapes reach us. With ADK's ``JSON_SCHEMA_FOR_FUNC_DECL`` feature on (the
@@ -172,6 +171,9 @@ def _effective_schema(schema: Any) -> dict[str, Any]:
     variants = normalised.pop("allOf", None)
     if isinstance(variants, list):
         merged: dict[str, Any] = {}
+        # A lone `$ref` keeps its name; one combined with other fields gives them up.
+        if len(variants) > 1 or "properties" in normalised:
+            variants = [_resolve(part, defs or {}) for part in variants]
         for part in variants:
             merged = _merge_schema(merged, _effective_schema(part))
         # Wrapper keys (e.g. `nullable`) win; `properties` / `required` still merge.
@@ -189,25 +191,8 @@ def _effective_schema(schema: Any) -> dict[str, Any]:
     return normalised
 
 
-def _inline_refs(node: Any, defs: dict[str, Any], seen: tuple[str, ...] = ()) -> Any:
-    """Replace each local ``$ref`` with its target; a recursive one stays as it is.
-
-    ``properties`` are left alone: each is a field of its own class.
-    """
-    if not defs:
-        return node
-    if isinstance(node, list):
-        return [_inline_refs(item, defs, seen) for item in node]
-    if not isinstance(node, dict):
-        return node
-    name = _ref_name(node, defs)
-    if name is not None and name not in seen:
-        siblings = {key: value for key, value in node.items() if key != "$ref"}
-        return _inline_refs({**defs[name], **siblings}, defs, (*seen, name))
-    return {
-        key: value if key == "properties" else _inline_refs(value, defs, seen)
-        for key, value in node.items()
-    }
+def _definitions(schema: dict[str, Any]) -> dict[str, Any]:
+    return {**(schema.get("definitions") or {}), **(schema.get("$defs") or {})}
 
 
 def _ref_name(schema: dict[str, Any], defs: dict[str, Any]) -> str | None:
@@ -217,6 +202,23 @@ def _ref_name(schema: dict[str, Any], defs: dict[str, Any]) -> str | None:
         name = ref.split("/")[-1]
         return name if name in defs else None
     return None
+
+
+def _resolve(raw: Any, defs: dict[str, Any]) -> dict[str, Any]:
+    """The effective schema, with a ``$ref`` at its top level replaced by its target."""
+    schema = _effective_schema(raw, defs)
+    name = _ref_name(schema, defs)
+    if name is None:
+        return schema
+    # Without its own name in reach, a definition that is only itself can't loop.
+    target = _resolve(defs[name], {key: value for key, value in defs.items() if key != name})
+    return _merge_schema(target, {key: value for key, value in schema.items() if key != "$ref"})
+
+
+def _with_shared_fields(schema: dict[str, Any], variant: Any, defs: dict[str, Any]) -> Any:
+    """A union's ``variant``, with the fields declared beside the union merged in."""
+    shared = {key: schema[key] for key in ("properties", "required") if key in schema}
+    return _merge_schema(shared, _resolve(variant, defs)) if shared else variant
 
 
 def _merge_schema(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
@@ -355,15 +357,10 @@ def _format_scalar(value: Any) -> str:
     return str(value)
 
 
-def _constraint_suffix(
-    schema: dict[str, Any], *, include_default: bool = False, branches: bool = False, depth: int = 0
-) -> str:
-    """Render what the type expression can't say as ``(minimum=1, maximum=7)``.
+def _constraints(schema: dict[str, Any]) -> list[str]:
+    """What the type expression can't say, such as ``minimum=1``.
 
-    Every keyword is rendered unless ``_RENDERED_ELSEWHERE`` or ``_OMITTED`` names
-    it. Schemas the type collapses, such as an array's items, are folded in under a
-    label. ``branches`` includes the object branches of a union or tuple, which a
-    parameter's docstring expands separately.
+    Every keyword is rendered unless ``_RENDERED_ELSEWHERE`` or ``_OMITTED`` names it.
     """
     parts = [
         f"{key}={_format_scalar(value)}"
@@ -373,8 +370,6 @@ def _constraint_suffix(
     examples = schema.get("examples")
     if isinstance(examples, list) and examples:
         parts.append("examples=" + ", ".join(_format_scalar(v) for v in examples))
-    if include_default and "default" in schema:
-        parts.append(f"default={_format_scalar(schema['default'])}")
     parts.extend(label for key, label in _FLAGS if schema.get(key) is True)
     if schema.get("additionalProperties") is False:
         parts.append("no other keys")
@@ -383,35 +378,6 @@ def _constraint_suffix(
         parts.extend(
             f"{name} requires {', '.join(needed)}" for name, needed in dependent.items() if needed
         )
-    if depth < _MAX_SCHEMA_DEPTH:
-        parts.extend(_nested_details(schema, branches=branches, depth=depth + 1))
-    return f" ({', '.join(parts)})" if parts else ""
-
-
-def _nested_details(schema: dict[str, Any], *, branches: bool, depth: int) -> list[str]:
-    """Details of the schemas inside ``schema`` that have no line of their own."""
-    nested: list[tuple[str, Any]] = [("items", schema.get("items"))]
-    extra = schema.get("additionalProperties")
-    if isinstance(extra, dict) and extra:
-        label = f"other keys: {_schema_to_type(extra)}" if schema.get("properties") else "values"
-        nested.append((label, extra))
-    for pattern, value in (schema.get("patternProperties") or {}).items():
-        nested.append((f"keys matching {pattern}: {_schema_to_type(value)}", value))
-    slots = [(f"[{i}]", slot) for i, slot in enumerate(schema.get("prefixItems") or [])]
-    variants = schema.get("anyOf") or schema.get("oneOf") or []
-    for label, raw in [*slots, *((_schema_to_type(v), v) for v in variants)]:
-        if branches or not _effective_schema(raw).get("properties"):
-            nested.append((label, raw))
-
-    parts = []
-    for label, raw in nested:
-        sub = _effective_schema(raw)
-        text = " ".join(_prose(sub).split())
-        text += _constraint_suffix(sub, include_default=True, branches=branches, depth=depth)
-        if text:
-            parts.append(f"{label}: {text.strip()}")
-        elif ": " in label:
-            parts.append(label)
     return parts
 
 
@@ -428,187 +394,21 @@ def _prose(schema: dict[str, Any]) -> str:
     return ""
 
 
-def _const_or_single_enum(schema: dict[str, Any]) -> str | None:
-    """A branch tag value: ``const`` or a one-element ``enum``."""
-    if "const" in schema:
-        return _format_scalar(schema["const"])
-    enum = schema.get("enum")
-    if isinstance(enum, list) and len(enum) == 1:
-        return _format_scalar(enum[0])
-    return None
-
-
-def _union_branch_tag(branch: dict[str, Any], *, discriminator: str | None) -> str | None:
-    """Label a union branch without implying a nested object key.
-
-    OpenAPI discriminator unions (``type: openapi | mcp``) often lose
-    ``discriminator`` once ADK inlines ``$ref`` into ``items``, leaving only a
-    single-value ``type`` enum on each object. Tag as ``(type=openapi)`` rather
-    than a fake ``openapi:`` key the model might nest under.
-    """
-    props = branch.get("properties")
-    if not isinstance(props, dict):
-        return None
-    names: list[str] = []
-    if discriminator:
-        names.append(discriminator)
-    if "type" not in names:
-        names.append("type")
-    for name in names:
-        raw = props.get(name)
-        if not isinstance(raw, dict):
-            continue
-        value = _const_or_single_enum(_effective_schema(raw))
-        if value is not None:
-            return f"{name}={value}"
-    return None
-
-
-def _describe_union(
-    schema: dict[str, Any], variants: list[Any], *, indent: str, depth: int
-) -> list[str]:
-    """Expand object ``oneOf``/``anyOf`` branches into the docstring.
-
-    The signature collapses every object variant to ``dict[str, Any]``, so
-    without this the keys on a discriminator union never reach the model.
-    Primitive-only unions stay in the type expression and are skipped here.
-    """
-    disc = schema.get("discriminator")
-    discriminator = None
-    if isinstance(disc, dict):
-        name = disc.get("propertyName")
-        if isinstance(name, str) and name:
-            discriminator = name
-
-    parent_required = schema.get("required")
-    lines: list[str] = []
-    for raw in variants:
-        branch = _effective_schema(raw)
-        if isinstance(parent_required, list):
-            branch = _merge_schema(branch, {"required": parent_required})
-        nested = _describe_fields(branch, indent=indent, depth=depth + 1)
-        if not nested:
-            continue
-        if lines:
-            lines.append(f"{indent}-- or --")
-        tag = _union_branch_tag(branch, discriminator=discriminator)
-        description = _prose(branch).splitlines()
-        suffix = _constraint_suffix(branch)
-        if tag:
-            head = f"{indent}({tag})"
-            if description:
-                head += f" - {description[0].strip()}"
-            lines.append(head + suffix)
-        elif description:
-            lines.append(f"{indent}{description[0].strip()}{suffix}")
-        elif suffix:
-            lines.append(f"{indent}{suffix.strip()}")
-        for extra in description[1:]:
-            lines.append(f"{indent}    {extra.strip()}")
-        lines.extend(nested)
-    return lines
-
-
-def _describe_properties(schema: dict[str, Any], *, indent: str, depth: int) -> list[str]:
-    """One line per object property, plus nested expansion."""
-    properties = schema.get("properties")
-    if not isinstance(properties, dict) or not properties:
-        return []
-    required = {name for name in (schema.get("required") or []) if isinstance(name, str)}
-    lines: list[str] = []
-    for name, raw in properties.items():
-        field = _effective_schema(raw)
-        head = f"{indent}{name}: {_schema_to_type(field)}"
-        if name in required:
-            head += " (required)"
-        description = _prose(field).splitlines()
-        if description:
-            head += f" - {description[0].strip()}"
-        lines.append(head + _constraint_suffix(field, include_default=True))
-        for extra in description[1:]:
-            lines.append(f"{indent}    {extra.strip()}")
-        lines.extend(_describe_fields(field, indent=indent + "    ", depth=depth + 1))
-    return lines
-
-
-def _describe_prefix_items(schema: dict[str, Any], *, indent: str, depth: int) -> list[str]:
-    """Expand object (or union) slots of a ``prefixItems`` tuple.
-
-    Primitive slots are already in the ``tuple[...]`` type expression.
-    """
-    prefix_items = schema.get("prefixItems")
-    if not isinstance(prefix_items, list) or not prefix_items:
-        return []
-    lines: list[str] = []
-    for index, raw in enumerate(prefix_items):
-        field = _effective_schema(raw)
-        nested = _describe_fields(field, indent=indent + "    ", depth=depth + 1)
-        if not nested:
-            continue
-        head = f"{indent}[{index}]: {_schema_to_type(field)}"
-        description = _prose(field).splitlines()
-        if description:
-            head += f" - {description[0].strip()}"
-        lines.append(head + _constraint_suffix(field, include_default=True))
-        for extra in description[1:]:
-            lines.append(f"{indent}    {extra.strip()}")
-        lines.extend(nested)
-    return lines
-
-
-def _describe_fields(schema: dict[str, Any], *, indent: str, depth: int = 0) -> list[str]:
-    """Lines describing an object's properties, recursing into nested schemas.
-
-    The signature can only ever say ``dict[str, Any]`` for an object, so without
-    this the key names, their types and their meanings never reach the model.
-    Multi-branch ``oneOf``/``anyOf`` is walked the same way: a single-branch
-    union is folded in ``_effective_schema``, but two object variants have no
-    ``properties`` at the union itself. Shared parent ``properties`` are listed
-    first, then the branches.
-    """
-    if depth >= _MAX_SCHEMA_DEPTH:
-        return []
-
-    schema = _effective_schema(schema)
-
-    variants = schema.get("anyOf") or schema.get("oneOf")
-    lines = _describe_properties(schema, indent=indent, depth=depth)
-    if isinstance(variants, list) and len(variants) > 1:
-        lines.extend(_describe_union(schema, variants, indent=indent, depth=depth))
-    if lines:
-        return lines
-
-    prefix_lines = _describe_prefix_items(schema, indent=indent, depth=depth)
-    if prefix_lines:
-        return prefix_lines
-
-    for key in ("items", "additionalProperties"):
-        if isinstance(schema.get(key), dict):
-            return _describe_fields(schema[key], indent=indent, depth=depth + 1)
-    return lines
-
-
 def _format_docstring(
     *,
     description: str,
-    param_docs: list[tuple[str, dict[str, Any], str | None]],
+    param_details: list[tuple[str, str]],
     returns: str,
 ) -> str:
     lines: list[str] = []
     summary = (description or "").strip() or "Call the tool."
     lines.extend(textwrap.wrap(summary, width=88) or [summary])
-    if param_docs:
-        lines.append("")
-        lines.append("Args:")
-        for name, schema, default_repr in param_docs:
-            desc = _prose(schema)
-            first, *rest = (desc or "").splitlines() or [""]
-            suffix = f" (default: {default_repr})" if default_repr is not None else ""
-            head = (first + _constraint_suffix(schema) + suffix).strip()
-            lines.append(f"    {name}: {head}" if head else f"    {name}:")
-            for extra in rest:
-                lines.append(f"        {extra}")
-            lines.extend(_describe_fields(schema, indent="        "))
+    if param_details:
+        lines.extend(["", "Args:"])
+        for name, details in param_details:
+            first, *rest = details.splitlines() or [""]
+            lines.append(f"    {name}: {first}".rstrip())
+            lines.extend(f"        {line}" for line in rest)
     if returns:
         lines.extend(["", "Returns:", *(f"    {line}" for line in returns.splitlines())])
     body = "\n    ".join(lines).replace("\\", "\\\\").replace('"""', '""\\"')
@@ -650,17 +450,6 @@ def _typed_dict_source(name: str, fields: _Fields, optional: bool) -> str:
     return f"{name} = TypedDict({name!r}, {{{body}\n}}{total})"
 
 
-def _response_details(raw: Any, defs: dict[str, Any], *, names: str) -> str:
-    """A response schema's prose and constraints, unless its title only repeats ``names``."""
-    schema = _effective_schema(_inline_refs(raw, defs))
-    prose = _prose(schema)
-    if not schema.get("description") and _pascal(prose) in re.findall(r"\w+", names):
-        prose = ""
-    lines = [line.strip() for line in prose.splitlines() if line.strip()]
-    details = "\n".join(lines) + _constraint_suffix(schema, include_default=True, branches=True)
-    return details.strip()
-
-
 def _referenced_defs(schema: Any, defs: dict[str, Any]) -> dict[str, Any]:
     """The ``defs`` entries ``schema`` refers to, transitively."""
     found: dict[str, Any] = {}
@@ -682,7 +471,7 @@ def _referenced_defs(schema: Any, defs: dict[str, Any]) -> dict[str, Any]:
 
 
 class _ModuleTypes:
-    """The ``TypedDict`` return types of one module's tools, shared by shape.
+    """The ``TypedDict`` parameter and return types of one module's tools, shared by shape.
 
     Identical shapes get one class, so the catalog defines a shape that many
     tools return once. A class is named after its schema (a ``$defs`` key or
@@ -722,13 +511,13 @@ class _ModuleTypes:
         depth: int = 0,
         own: bool = False,
     ) -> str:
-        """Convert a response schema to a type expression, defining its classes.
+        """Convert a schema to a type expression, defining its classes.
 
         ``short`` names an object found here; ``parent`` is the enclosing
         class's preferred name, used to qualify ``short`` on a clash. ``own``
         marks the tool's top level, whose untitled object isn't shared.
         """
-        schema = _effective_schema(schema)
+        schema = _effective_schema(schema, defs)
         if depth >= _MAX_SCHEMA_DEPTH:
             return "Any"
         ty = schema.get("type")
@@ -747,7 +536,7 @@ class _ModuleTypes:
         elif "enum" in schema:
             return _schema_to_type(schema)
         elif isinstance(variants, list) and variants:
-            parts = [child(v, short, own) for v in variants]
+            parts = [child(_with_shared_fields(schema, v, defs), short, own) for v in variants]
         elif isinstance(ty, list):
             rest = {k: v for k, v in schema.items() if k not in ("type", "nullable")}
             parts = [child({**rest, "type": t}, short, own) for t in ty]
@@ -776,6 +565,83 @@ class _ModuleTypes:
             unique.append("None")
         return " | ".join(unique)
 
+    def details(
+        self,
+        raw: Any,
+        *,
+        names: str,
+        short: str,
+        parent: str,
+        defs: dict[str, Any],
+        depth: int = 0,
+        own: bool = False,
+    ) -> str:
+        """A schema's prose and constraints, unless its title only repeats ``names``.
+
+        Takes what ``type_of`` took for the same schema, so that schemas folded in
+        from inside it, such as a union's branches, are labeled with their classes.
+        """
+        schema = _resolve(raw, defs)
+        prose = _prose(schema)
+        if not schema.get("description") and _pascal(prose) in re.findall(r"\w+", names):
+            prose = ""
+        text = "\n".join(line.strip() for line in prose.splitlines() if line.strip())
+        parts = _constraints(schema)
+        if depth < _MAX_SCHEMA_DEPTH:
+            parts += self._nested_details(
+                schema, short=short, parent=parent, defs=defs, depth=depth + 1, own=own
+            )
+        return f"{text} ({', '.join(parts)})".strip() if parts else text
+
+    def _nested_details(
+        self,
+        schema: dict[str, Any],
+        *,
+        short: str,
+        parent: str,
+        defs: dict[str, Any],
+        depth: int,
+        own: bool,
+    ) -> list[str]:
+        """Details of the schemas inside ``schema`` that have no line of their own."""
+        parts = []
+
+        def fold(
+            label: str, sub: Any, short: str, *, typed: bool = False, own: bool = False
+        ) -> None:
+            ty = self.type_of(sub, short=short, parent=parent, defs=defs, depth=depth, own=own)
+            text = self.details(
+                sub, names=ty, short=short, parent=parent, defs=defs, depth=depth, own=own
+            )
+            head = ": ".join(part for part in (label, ty if typed else "") if part)
+            if text or (label and typed):
+                parts.append(f"{head}: {' '.join(text.split())}" if text else head)
+
+        item = f"{short}Item"
+        if isinstance(schema.get("items"), dict):
+            fold("items", schema["items"], item)
+        for index, slot in enumerate(schema.get("prefixItems") or []):
+            fold(f"[{index}]", slot, item, typed=True)
+        for variant in schema.get("anyOf") or schema.get("oneOf") or []:
+            fold("", _with_shared_fields(schema, variant, defs), short, typed=True, own=own)
+        untyped = [
+            (f"keys matching {pattern}", value)
+            for pattern, value in (schema.get("patternProperties") or {}).items()
+        ]
+        extra = schema.get("additionalProperties")
+        if isinstance(extra, dict) and extra:
+            if schema.get("properties"):
+                untyped.append(("other keys", extra))
+            else:
+                fold("values", extra, f"{short}Value")
+        for label, value in untyped:
+            # A `TypedDict` can't type these keys, so an object here has no class to name.
+            if _is_object(target := _resolve(value, defs)):
+                parts.append(f"{label}: {_format_scalar(target)}")
+            else:
+                fold(label, value, f"{short}Value", typed=True)
+        return parts
+
     def _claim(self, candidates: list[str]) -> str:
         valid = [
             name
@@ -800,7 +666,14 @@ class _ModuleTypes:
         fields = []
         for key, raw in schema["properties"].items():
             ty = self.type_of(raw, short=_pascal(key), parent=parent, defs=defs, depth=depth + 1)
-            details = _response_details(raw, defs, names=f"{_pascal(key)} {ty}")
+            details = self.details(
+                raw,
+                names=f"{_pascal(key)} {ty}",
+                short=_pascal(key),
+                parent=parent,
+                defs=defs,
+                depth=depth + 1,
+            )
             if required and key not in required:
                 ty = f"NotRequired[{ty}]"
             fields.append((key, ty, details))
@@ -816,18 +689,15 @@ class _ModuleTypes:
         share: bool,
     ) -> str:
         fields, optional = self._fields(schema, parent=candidates[0], defs=defs, depth=depth)
-        shape = repr((fields, optional))
-        if share and shape in self._by_shape:
-            return self._by_shape[shape]
-        name = self._claim(candidates)
-        self._define(name, fields, optional)
-        if share:
-            self._by_shape[shape] = name
-        return name
+        shape = repr((fields, optional) if share else (candidates, fields, optional))
+        if shape not in self._by_shape:
+            name = self._by_shape[shape] = self._claim(candidates)
+            self._define(name, fields, optional)
+        return self._by_shape[shape]
 
     def _ref(self, name: str, target: Any, *, parent: str, defs: dict[str, Any], depth: int) -> str:
         """A ``$defs`` entry, named after its key. Claimed before its fields, so it may recurse."""
-        target = _effective_schema(target)
+        target = _effective_schema(target, defs)
         if not _is_object(target):
             return self.type_of(
                 target, short=_pascal(name), parent=parent, defs=defs, depth=depth + 1
@@ -836,7 +706,8 @@ class _ModuleTypes:
         shape = "$ref " + json.dumps(key, sort_keys=True, default=str)
         if shape not in self._by_shape:
             cls = self._by_shape[shape] = self._claim([_pascal(name), parent + _pascal(name)])
-            fields, optional = self._fields(target, parent=cls, defs=defs, depth=depth)
+            # Each target is defined once, so nesting through refs needs no depth limit.
+            fields, optional = self._fields(target, parent=cls, defs=defs, depth=0)
             self._define(cls, fields, optional)
             self._by_shape.setdefault(repr((fields, optional)), cls)
         return self._by_shape[shape]
@@ -893,7 +764,7 @@ class RenderedTool:
     params: tuple[RenderedParam, ...]
     return_type: str
     types: tuple[str, ...]
-    """Source of each ``TypedDict`` the return type uses, transitively, parents first."""
+    """Source of each ``TypedDict`` the signature uses, transitively, parents first."""
 
     def signature_for(self, target: Target) -> str:
         """Return the ``def name(...) -> T:`` line for the requested target."""
@@ -924,21 +795,8 @@ def _render_params(params: tuple[RenderedParam, ...], *, target: Target) -> str:
 
 
 def _ensure_optional_type(type_expr: str) -> str:
-    """Return ``type_expr`` augmented with ``| None`` if not already present.
-
-    Avoids ``str | None | None`` for params whose schema was already
-    ``nullable: true`` (which ``_schema_to_type`` rendered as ``str | None``).
-    """
-    parts = [p.strip() for p in type_expr.split("|")]
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for part in parts:
-        if part and part not in seen:
-            seen.add(part)
-            deduped.append(part)
-    if "None" not in seen:
-        deduped.append("None")
-    return " | ".join(deduped)
+    """Return ``type_expr`` with ``| None`` added if it doesn't already end with it."""
+    return type_expr if type_expr.endswith("| None") else f"{type_expr} | None"
 
 
 @dataclass(frozen=True)
@@ -978,8 +836,9 @@ def _render_tool(nt: NamespacedTool, types: _ModuleTypes) -> RenderedTool:
     required = set(schema.get("required") or [])
     ordered = sorted(props.items(), key=lambda kv: (kv[0] not in required, kv[0]))
 
+    defs = _definitions(schema)
     params: list[RenderedParam] = []
-    param_docs: list[tuple[str, dict[str, Any], str | None]] = []
+    param_details: list[tuple[str, str]] = []
 
     seen_param_names: dict[str, str] = {}
 
@@ -993,9 +852,9 @@ def _render_tool(nt: NamespacedTool, types: _ModuleTypes) -> RenderedTool:
                 "of the tool parameters so the generated stub signature is unambiguous."
             )
         seen_param_names[py_name] = raw_name
-        subschema = _effective_schema(subschema)
-        type_expr = _schema_to_type(subschema)
-        default = _python_default(subschema)
+        short, parent = _pascal(raw_name), _pascal(nt.attribute)
+        type_expr = types.type_of(subschema, short=short, parent=parent, defs=defs)
+        default = _python_default(_effective_schema(subschema, defs))
         is_required = raw_name in required
         params.append(
             RenderedParam(
@@ -1006,8 +865,10 @@ def _render_tool(nt: NamespacedTool, types: _ModuleTypes) -> RenderedTool:
                 schema_default=default,
             )
         )
-        doc_default = default if (not is_required and default is not None) else None
-        param_docs.append((py_name, subschema, doc_default))
+        details = types.details(
+            subschema, names=f"{short} {type_expr}", short=short, parent=parent, defs=defs
+        )
+        param_details.append((py_name, details))
 
     description = ""
     if declaration is not None and declaration.description:
@@ -1020,21 +881,23 @@ def _render_tool(nt: NamespacedTool, types: _ModuleTypes) -> RenderedTool:
     return_type = "Any"
     returns = ""
     if isinstance(response, dict) and response:
-        defs = {**(response.get("definitions") or {}), **(response.get("$defs") or {})}
+        defs = _definitions(response)
         short = _pascal(nt.attribute) + "Response"
         return_type = types.type_of(response, short=short, parent="", defs=defs, own=True)
-        returns = _response_details(response, defs, names=return_type)
+        returns = types.details(
+            response, names=return_type, short=short, parent="", defs=defs, own=True
+        )
 
     return RenderedTool(
         attribute=nt.attribute,
         dotted_path=nt.dotted_path,
         namespace=nt.namespace,
         docstring=_format_docstring(
-            description=description, param_docs=param_docs, returns=returns
+            description=description, param_details=param_details, returns=returns
         ),
         params=tuple(params),
         return_type=return_type,
-        types=types.uses(return_type),
+        types=types.uses(" ".join([return_type, *(p.type_expr for p in params)])),
     )
 
 

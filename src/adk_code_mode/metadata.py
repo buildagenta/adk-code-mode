@@ -42,7 +42,7 @@ HOW_TO_USE = (
 # Every tier without signatures needs these: the full tier shows them inline.
 READ_BEFORE_CALLING = (
     "Before calling a function you haven't used, print its stub to see its "
-    "signature, docstring and the fields of its return type: "
+    "signature, docstring and the fields of its parameter and return types: "
     "`/tools/<module>/<fn>.py`, or `/tools/<fn>.py` for a function imported from "
     "`tools`. Print every stub you need in one `execute_code` call."
 )

@@ -1,16 +1,13 @@
 # SPDX-FileCopyrightText: 2025-present Agenta <hello@buildagenta.com>
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Placeholders for the results of writes that haven't run.
+"""Placeholders for the results of calls that haven't run.
 
-A write is a call that needs approval, or waits behind one that does. The host runs a
-block as a dry run first, where each write answers with a ``Placeholder``. Code can print one, or
-take a key or attribute of one to print, but passing one to a call or using one in
-a condition or loop raises ``PlaceholderError``. The block then fails, so a block
-only asks for approval when no call or branch depends on a write's result.
-
-That also means the block can run in full when the person rejects its writes, so a
-rejected write answers with a ``Placeholder`` too, which says so.
+The host runs a block that needs approval once with every call held, and each answers
+with a ``Placeholder``. Code can print one, or take a key or attribute of one to print,
+but passing one to a call or using one in a condition or loop raises
+``PlaceholderError``. The block then fails, so a block only asks for approval when none
+of its calls or branches depends on another call's result.
 """
 
 from __future__ import annotations
@@ -20,7 +17,7 @@ from typing import Any
 
 
 class PlaceholderError(BaseException):
-    """Raised when code uses the result of a write that hasn't run.
+    """Raised when code uses the result of a call that hasn't run.
 
     A ``BaseException`` so the code's own ``except Exception`` can't swallow it.
     """
@@ -29,15 +26,15 @@ class PlaceholderError(BaseException):
 def rule_message(label: str) -> str:
     """Explain the rule a block broke by using ``label``."""
     return (
-        f"{label} isn't available: a call waiting for the person's approval has a result "
-        "only once it runs. Code can print this, but can't pass it to another call or use "
-        "it in a condition or loop. Unless the call was rejected, move the calls that use "
-        "it to the next execute_code block."
+        f"{label} isn't available: its call hasn't run, because its block needs the person's "
+        "approval first. Code can print this, but can't pass it to another call or use it in "
+        "a condition or loop. Make the call in one execute_code block, then use its result in "
+        "the next."
     )
 
 
 class Placeholder:
-    """Stands in for the result of a write that hasn't run."""
+    """Stands in for the result of a call that hasn't run."""
 
     __slots__ = ("_label",)
 
@@ -105,7 +102,7 @@ def _encode_placeholder(self: json.JSONEncoder, o: Any) -> Any:
     return _default(self, o)
 
 
-# So `print(json.dumps(result))` shows a write's placeholder like `print(result)` does.
+# So `print(json.dumps(result))` shows a placeholder like `print(result)` does.
 json.JSONEncoder.default = _encode_placeholder  # type: ignore[method-assign]
 
 

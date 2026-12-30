@@ -12,10 +12,10 @@ Call sequence matches ADK's own flow:
 
 1. ``plugin_manager.run_before_tool_callback``
 2. ``agent.canonical_before_tool_callbacks`` (first non-``None`` wins)
-3. ``tool.check_require_confirmation``: a call that needs confirmation is a write.
-   It is held, unless the person already approved it, and the code gets a
-   placeholder (see ``adk_code_mode.approvals``). So is any later call to a tool
-   ``is_write`` picks, which keeps the block's writes in order.
+3. ``tool.check_require_confirmation``: a call that needs confirmation is held,
+   unless the person already approved it, and the code gets a placeholder (see
+   ``adk_code_mode.approvals``). So is every call after it, and with ``hold`` every
+   call in the block.
 4. ``tool.run_async(args=..., tool_context=...)``
 5. On exception in step 3 or 4: ``plugin_manager.run_on_tool_error_callback`` →
    ``agent.canonical_on_tool_error_callbacks``. If no replacement, re-raise.
@@ -77,11 +77,9 @@ class DispatchResult:
     error_message: str | None = None
     status_code: int | None = None
     pending: bool = False
-    """A write held for approval: the code gets a placeholder for its result."""
+    """Held until the person answers: the code gets a placeholder for its result."""
     needs_approval: bool = False
-    """The person must approve this pending write, rather than one before it."""
-    rejected: bool = False
-    """A write the person rejected: the code gets a placeholder that says so."""
+    """The person must approve this pending call, rather than another in its block."""
 
 
 @dataclass(frozen=True)
@@ -144,15 +142,14 @@ class ToolCall:
 
 
 ToolCallCallback = Callable[[InvocationContext, ToolCall], Awaitable[None]]
-IsWriteCallback = Callable[[BaseTool], bool]
 
 
 class UnsupportedToolActionError(RuntimeError):
     """Raised when a tool requests ADK actions code mode cannot surface."""
 
 
-class _WriteHeld(Exception):
-    """Raised when a call needs confirmation the person hasn't given yet, or follows one."""
+class _CallHeld(Exception):
+    """Raised when a call, or another in its block, needs the person's confirmation first."""
 
     def __init__(self, *, needs_approval: bool) -> None:
         super().__init__()
@@ -170,7 +167,7 @@ class Dispatcher:
         execution_id: str,
         per_tool_timeout_seconds: float | None = None,
         on_tool_call: ToolCallCallback | None = None,
-        is_write: IsWriteCallback | None = None,
+        hold: bool = False,
         answers: Answers | None = None,
     ) -> None:
         self._ctx = invocation_context
@@ -179,7 +176,7 @@ class Dispatcher:
         self._counter = 0
         self._per_tool_timeout = per_tool_timeout_seconds
         self._on_tool_call = on_tool_call
-        self._is_write = is_write
+        self._hold = hold
         self._merge_lock = asyncio.Lock()
         self._artifact_delta: dict[str, int] = {}
         self._answers = answers
@@ -229,9 +226,9 @@ class Dispatcher:
     ) -> DispatchResult:
         """Resolve and run one tool call, then report it to ``on_tool_call``. Never raises.
 
-        With ``answers``, the call is answered from the log instead of run. A write is
-        held unless ``confirmed``. Neither is reported, nor is a call cancelled along
-        with its block.
+        With ``answers``, the call is answered from the log instead of run. One that needs
+        approval is held unless ``confirmed``. Neither is reported, nor is a call cancelled
+        along with its block.
         """
         if self._answers is not None:
             result = self._answers.answer(name, args)
@@ -301,7 +298,7 @@ class Dispatcher:
             )
         except asyncio.CancelledError:
             raise
-        except _WriteHeld as held:
+        except _CallHeld as held:
             return DispatchResult(ok=True, pending=True, needs_approval=held.needs_approval)
         except HTTPStatusError as exc:
             return DispatchResult(
@@ -374,13 +371,14 @@ class Dispatcher:
                 # `check_require_confirmation` is held back too. A check that fails
                 # is handled like a tool that fails, as in ADK 2.
                 if not confirmed:
-                    if await inner.check_require_confirmation(args, tool_context) is True:
-                        raise _WriteHeld(needs_approval=True)
-                    if self._follows_held_write(inner):
-                        raise _WriteHeld(needs_approval=False)
+                    needs_approval = (
+                        await inner.check_require_confirmation(args, tool_context) is True
+                    )
+                    if needs_approval or self._holding():
+                        raise _CallHeld(needs_approval=needs_approval)
                 response = await tool.run_async(args=args, tool_context=tool_context)
                 raise_for_failed_result(inner, response)
-            except (UnsupportedToolActionError, _WriteHeld):
+            except (UnsupportedToolActionError, _CallHeld):
                 # Neither is the tool failing, so an error callback can't answer it.
                 raise
             except asyncio.CancelledError as cancelled:
@@ -423,12 +421,8 @@ class Dispatcher:
             )
         return response, tool_context
 
-    def _follows_held_write(self, tool: BaseTool) -> bool:
-        return (
-            self._is_write is not None
-            and any(call.result.pending for call in self.calls)
-            and self._is_write(tool)
-        )
+    def _holding(self) -> bool:
+        return self._hold or any(call.result.pending for call in self.calls)
 
     async def _run_on_error(
         self,

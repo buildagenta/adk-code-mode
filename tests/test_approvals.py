@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: 2025-present Agenta <hello@buildagenta.com>
 #
 # SPDX-License-Identifier: Apache-2.0
-"""End-to-end tests for blocks whose writes need the person's approval.
+"""End-to-end tests for blocks with calls that need the person's approval.
 
 Drives a real ``Runner`` with a canned LLM through ADK's own confirmation flow: the
-block's dry run asks once, the run pauses, and the answer resumes it.
+block's first pass asks once, the run pauses, and the answer resumes it.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -30,13 +31,20 @@ _CONFIRMATION = "adk_request_confirmation"
 
 
 class _Issues:
-    """A fake issue tracker: one read, one write that needs confirmation."""
+    """A fake issue tracker: a read, and two changes, one of which needs confirmation."""
 
-    def __init__(self, *, failing_title: str | None = None, confirm_reads: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        failing_title: str | None = None,
+        confirm_reads: bool = False,
+        confirm_creates: bool | Callable[..., bool] = True,
+    ) -> None:
         self.created: list[str] = []
         self.reads = 0
         self._failing_title = failing_title
         self._confirm_reads = confirm_reads
+        self._confirm_creates = confirm_creates
 
     def tools(self) -> list[FunctionTool]:
         def list_issues() -> list[str]:
@@ -57,7 +65,7 @@ class _Issues:
 
         return [
             FunctionTool(list_issues, require_confirmation=self._confirm_reads),
-            FunctionTool(create_issue, require_confirmation=True),
+            FunctionTool(create_issue, require_confirmation=self._confirm_creates),
             FunctionTool(add_label),
         ]
 
@@ -134,50 +142,81 @@ def _last_result(events: list[Any]) -> Any:
     return results[-1]
 
 
+def _listed(events: list[Any]) -> list[dict[str, Any]]:
+    """The calls the one approval in ``events`` asks for."""
+    (request,) = _confirmation_requests(events)
+    assert request.args is not None
+    writes = request.args["toolConfirmation"]["payload"]["writes"]
+    assert isinstance(writes, list)
+    return writes
+
+
 @pytest.mark.asyncio
-async def test_a_block_with_several_writes_asks_once_and_runs_them_as_shown() -> None:
+async def test_a_block_asks_once_and_runs_every_call_in_order_once_approved() -> None:
     issues = _Issues()
     chat = _Chat(
         issues,
-        "from tools import create_issue, list_issues\n"
-        "print(len(list_issues()))\n"
+        "from tools import add_label, create_issue, list_issues\n"
+        "print(list_issues())\n"
+        "add_label(title='first')\n"
         "a = create_issue(title='A')\n"
+        "print(list_issues())\n"
         "b = create_issue(title='B')\n"
         "print(a, b['id'])\n",
     )
 
     events = await chat.start()
+    # Only what needs approval is listed, but nothing has run.
+    assert _listed(events) == [
+        {"tool": "create_issue", "args": {"title": "A"}},
+        {"tool": "create_issue", "args": {"title": "B"}},
+    ]
     (request,) = _confirmation_requests(events)
     assert request.args is not None
-    confirmation = request.args["toolConfirmation"]
-    assert confirmation["payload"] == {
-        "writes": [
-            {"tool": "create_issue", "args": {"title": "A"}},
-            {"tool": "create_issue", "args": {"title": "B"}},
-        ]
-    }
-    assert confirmation["hint"].startswith('Approve these changes?\n1. create_issue(title="A")')
+    hint = request.args["toolConfirmation"]["hint"]
+    assert hint.startswith('Approve these changes?\n1. create_issue(title="A")')
     assert issues.created == []
+    assert issues.reads == 0
     # The run pauses: the model isn't called again until the person answers.
     assert not any(part.text for event in events for part in event.content.parts)
 
     events = await chat.answer(events, confirmed=True)
-    assert issues.created == ["A", "B"]
-    assert issues.reads == 1
-    assert _last_result(events)["stdout"] == "0\n{'id': 1} 2\n"
+    assert issues.created == ["label first", "A", "B"]
+    result = _last_result(events)
+    assert result["stdout"] == "[]\n['label first', 'A']\n{'id': 2} 3\n"
+    assert result["stderr"] == ""
     assert _confirmation_requests(events) == []
 
 
 @pytest.mark.asyncio
-async def test_a_write_that_depends_on_another_write_fails_the_dry_run() -> None:
+async def test_a_block_without_a_tool_that_needs_approval_runs_normally() -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "from tools import add_label, create_issue, list_issues\n"
+        "add_label(title='first')\n"
+        "for title in list_issues():\n"
+        "    add_label(title=title)\n"
+        "print(len(list_issues()))\n",
+    )
+
+    events = await chat.start()
+    assert _confirmation_requests(events) == []
+    assert issues.created == ["label first", "label label first"]
+    assert _last_result(events)["stdout"] == "2\n"
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_uses_another_calls_result_stops_the_block_before_anything_runs() -> None:
     issues = _Issues()
     chat = _Chat(
         issues,
         "import json\n"
-        "from tools import create_issue\n"
+        "from tools import add_label, create_issue\n"
+        "add_label(title='first')\n"
         "a = create_issue(title='A')\n"
         "print(a['id'], json.dumps(a))\n"
-        "create_issue(title=f\"Child of {a['id']}\")\n",
+        "add_label(title=f\"Child of {a['id']}\")\n",
     )
 
     events = await chat.start()
@@ -185,15 +224,46 @@ async def test_a_write_that_depends_on_another_write_fails_the_dry_run() -> None
     assert issues.created == []
     result = _last_result(events)
     assert result["stdout"] == (
-        "<result of create_issue #1>['id'] \"<result of create_issue #1>\"\n"
+        "<result of create_issue #2>['id'] \"<result of create_issue #2>\"\n"
     )
-    assert "<result of create_issue #1> isn't available" in result["stderr"]
-    assert "move the calls that use it to the next execute_code block" in result["stderr"]
-    assert result["stderr"].endswith('so these didn\'t run:\n- create_issue(title="A")')
+    assert "<result of create_issue #2> isn't available" in result["stderr"]
+    assert "then use its result in the next" in result["stderr"]
+    assert "tools that need the person's approval (create_issue)" in result["stderr"]
+    assert result["stderr"].endswith(
+        "What happened to its calls:\n"
+        '- add_label(title="first"): didn\'t run\n'
+        '- create_issue(title="A"): didn\'t run'
+    )
 
 
 @pytest.mark.asyncio
-async def test_a_write_result_used_in_a_condition_fails_the_dry_run() -> None:
+async def test_a_change_that_uses_a_read_after_another_change_gets_the_new_value() -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "from tools import create_issue, list_issues\n"
+        "create_issue(title='A')\n"
+        "count = len(list_issues())\n"
+        "create_issue(title=f'After {count}')\n",
+        "create_issue(title='A')\n",
+        "count = len(list_issues())\n",
+        "create_issue(title=f'After {count}')\n",
+    )
+
+    # In one block, nothing runs and the person isn't asked. Split up, they are.
+    events = await chat.start()
+    assert _listed(events) == [{"tool": "create_issue", "args": {"title": "A"}}]
+    assert issues.created == []
+    assert issues.reads == 0
+
+    events = await chat.answer(events, confirmed=True)
+    assert _listed(events) == [{"tool": "create_issue", "args": {"title": "After 1"}}]
+    await chat.answer(events, confirmed=True)
+    assert issues.created == ["A", "After 1"]
+
+
+@pytest.mark.asyncio
+async def test_a_result_used_in_a_condition_stops_the_block() -> None:
     issues = _Issues()
     chat = _Chat(
         issues,
@@ -212,11 +282,12 @@ async def test_a_write_result_used_in_a_condition_fails_the_dry_run() -> None:
 
 
 @pytest.mark.asyncio
-async def test_writes_stop_at_the_first_failure() -> None:
+async def test_calls_stop_at_the_first_failure() -> None:
     issues = _Issues(failing_title="A")
     chat = _Chat(
         issues,
-        "from tools import create_issue\n"
+        "from tools import add_label, create_issue\n"
+        "add_label(title='first')\n"
         "for title in ['A', 'B']:\n"
         "    try:\n"
         "        create_issue(title=title)\n"
@@ -225,44 +296,10 @@ async def test_writes_stop_at_the_first_failure() -> None:
     )
 
     events = await chat.answer(await chat.start(), confirmed=True)
-    assert issues.created == []
+    assert issues.created == ["label first"]
     stdout = _last_result(events)["stdout"]
     assert "can't create A" in stdout
     assert "NotRun: This call didn't run because an earlier one in the block failed" in stdout
-
-
-# Everything but the read is a write, and only `create_issue` needs approval.
-_WRITES: dict[str, Any] = {"is_write": lambda tool: tool.name != "list_issues"}
-
-_WRITES_THAT_DO_AND_DONT_ASK = (
-    "from tools import add_label, create_issue, list_issues\n"
-    "add_label(title='first')\n"
-    "print(create_issue(title='A'))\n"
-    "print(len(list_issues()))\n"
-    "add_label(title='second')\n"
-    "print('finished')\n"
-)
-
-
-@pytest.mark.asyncio
-async def test_writes_after_one_that_waits_are_held_and_run_in_order() -> None:
-    issues = _Issues()
-    chat = _Chat(issues, _WRITES_THAT_DO_AND_DONT_ASK, **_WRITES)
-
-    events = await chat.start()
-    (request,) = _confirmation_requests(events)
-    assert request.args is not None
-    # Only what needs approval is listed, and only what came before it has run.
-    assert request.args["toolConfirmation"]["payload"] == {
-        "writes": [{"tool": "create_issue", "args": {"title": "A"}}]
-    }
-    assert issues.created == ["label first"]
-    assert issues.reads == 1
-
-    events = await chat.answer(events, confirmed=True)
-    assert issues.created == ["label first", "A", "label second"]
-    assert _last_result(events)["stdout"] == "{'id': 2}\n1\nfinished\n"
-    assert _last_result(events)["stderr"] == ""
 
 
 @pytest.mark.asyncio
@@ -275,15 +312,11 @@ async def test_a_read_that_needs_approval_waits_and_the_next_block_can_use_it() 
         "found = list_issues()\n"
         "print(found)\n",
         "for title in found:\n    add_label(title=title)\n",
-        **_WRITES,
     )
 
     events = await chat.start()
-    (request,) = _confirmation_requests(events)
-    assert request.args is not None
-    assert request.args["toolConfirmation"]["payload"] == {
-        "writes": [{"tool": "list_issues", "args": {}}]
-    }
+    assert _listed(events) == [{"tool": "list_issues", "args": {}}]
+    assert issues.created == []
     assert issues.reads == 0
 
     await chat.answer(events, confirmed=True)
@@ -292,55 +325,125 @@ async def test_a_read_that_needs_approval_waits_and_the_next_block_can_use_it() 
 
 
 @pytest.mark.asyncio
-async def test_rejecting_skips_only_the_listed_writes() -> None:
-    issues = _Issues()
-    chat = _Chat(issues, _WRITES_THAT_DO_AND_DONT_ASK, **_WRITES)
-
-    events = await chat.answer(await chat.start(), confirmed=False)
-    assert issues.created == ["label first", "label second"]
-    result = _last_result(events)
-    assert result["stdout"] == "<create_issue #1 was rejected>\n1\nfinished\n"
-    assert result["stderr"] == (
-        "What happened to the calls that waited for the person's approval:\n"
-        '- create_issue(title="A"): Rejected: The person rejected this call, so it didn\'t run.\n'
-        '- add_label(title="second"): ran'
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_later_block_cant_use_a_rejected_writes_result() -> None:
+async def test_rejecting_runs_nothing_in_the_block() -> None:
     issues = _Issues()
     chat = _Chat(
         issues,
-        "from tools import add_label, create_issue\na = create_issue(title='A')\n",
-        "add_label(title=a['id'])\n",
+        "from tools import add_label, create_issue, list_issues\nexisting = list_issues()\n",
+        "add_label(title='first')\ncreate_issue(title='A')\nadd_label(title='second')\n",
+        "print('still here', existing)\n",
     )
 
     events = await chat.answer(await chat.start(), confirmed=False)
     assert issues.created == []
-    stderr = _last_result(events)["stderr"]
-    assert "<create_issue #1 was rejected>['id'] isn't available" in stderr
+    assert issues.reads == 1
+    rejected, after = [
+        response.response for event in events for response in event.get_function_responses()
+    ]
+    assert rejected["stdout"] == ""
+    assert rejected["stderr"] == (
+        "The person rejected this block, so the calls that waited for their answer didn't run. "
+        "What happened to its calls:\n"
+        '- add_label(title="first"): didn\'t run\n'
+        '- create_issue(title="A"): rejected\n'
+        '- add_label(title="second"): didn\'t run'
+    )
+    # The variables from the blocks before it stay.
+    assert after["stdout"] == "still here []\n"
 
 
 @pytest.mark.asyncio
-async def test_a_block_that_fails_says_which_writes_didnt_run() -> None:
+async def test_rejecting_says_when_the_earlier_variables_are_lost(tmp_path: Path) -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        _dies_the_second_time(tmp_path / "ran"),
+        "from tools import create_issue\ncreate_issue(title='A')\n",
+    )
+
+    events = await chat.answer(await chat.start(), confirmed=False)
+    assert issues.created == []
+    assert _last_result(events)["stderr"].endswith("variables from earlier blocks are lost.")
+
+
+@pytest.mark.asyncio
+async def test_calls_that_turn_out_not_to_need_approval_run_without_asking() -> None:
+    issues = _Issues(confirm_creates=lambda title: title == "big")
+    chat = _Chat(
+        issues,
+        "from tools import create_issue\nsmall = create_issue(title='small')\nprint(small)\n",
+        "print(small['id'])\ncreate_issue(title='small')\ncreate_issue(title='big')\n",
+    )
+
+    events = await chat.start()
+    assert issues.created == ["small"]
+    assert _last_result(events[:-1])["stdout"] == "{'id': 1}\n"
+    assert _listed(events) == [{"tool": "create_issue", "args": {"title": "big"}}]
+
+    events = await chat.answer(events, confirmed=True)
+    assert issues.created == ["small", "small", "big"]
+    assert _last_result(events)["stdout"] == "1\n"
+
+
+@pytest.mark.asyncio
+async def test_a_function_from_an_earlier_block_can_ask() -> None:
     issues = _Issues()
     chat = _Chat(
         issues,
         "from tools import add_label, create_issue\n"
-        "add_label(title='first')\n"
-        "create_issue(title='A')\n"
-        "raise ValueError('oops')\n",
-        **_WRITES,
+        "def create(title):\n"
+        "    create_issue(title=title)\n",
+        "add_label(title='first')\ncreate('A')\n",
     )
 
-    stderr = _last_result(await chat.start())["stderr"]
-    assert issues.created == ["label first"]
-    assert stderr.endswith('so these didn\'t run:\n- create_issue(title="A")')
+    events = await chat.start()
+    assert _listed(events) == [{"tool": "create_issue", "args": {"title": "A"}}]
+    assert issues.created == []
+    await chat.answer(events, confirmed=True)
+    assert issues.created == ["label first", "A"]
+
+
+_HIDDEN = (
+    "import tools\n"
+    "tools.add_label(title='first')\n"
+    "print(getattr(tools, 'create_' + 'issue')(title='A'))\n"
+    "print(tools.list_issues())\n"
+)
 
 
 @pytest.mark.asyncio
-async def test_code_that_fails_after_its_writes_ran_says_they_did() -> None:
+async def test_a_hidden_call_is_held_with_everything_after_it() -> None:
+    issues = _Issues()
+    chat = _Chat(issues, _HIDDEN)
+
+    events = await chat.start()
+    assert _listed(events) == [{"tool": "create_issue", "args": {"title": "A"}}]
+    assert issues.created == ["label first"]
+    assert issues.reads == 0
+
+    events = await chat.answer(events, confirmed=True)
+    assert issues.created == ["label first", "A"]
+    assert _last_result(events)["stdout"] == "{'id': 2}\n['label first', 'A']\n"
+
+
+@pytest.mark.asyncio
+async def test_a_hidden_calls_block_says_what_ran() -> None:
+    issues = _Issues()
+    chat = _Chat(issues, _HIDDEN)
+    outcomes = '- add_label(title="first"): ran\n- create_issue(title="A"): {}\n- list_issues(): didn\'t run'
+
+    events = await chat.answer(await chat.start(), confirmed=False)
+    assert issues.created == ["label first"]
+    assert _last_result(events)["stderr"].endswith(outcomes.format("rejected"))
+
+    chat = _Chat(issues, f"{_HIDDEN}raise ValueError('oops')\n")
+    stderr = _last_result(await chat.start())["stderr"]
+    assert "tools that need the person's approval (create_issue)" in stderr
+    assert stderr.endswith(outcomes.format("didn't run"))
+
+
+@pytest.mark.asyncio
+async def test_code_that_fails_after_its_calls_ran_says_they_did() -> None:
     issues = _Issues()
     chat = _Chat(
         issues,
@@ -351,7 +454,7 @@ async def test_code_that_fails_after_its_writes_ran_says_they_did() -> None:
     assert issues.created == ["A"]
     stderr = _last_result(events)["stderr"]
     assert "KeyError: 'missing'" in stderr
-    assert stderr.endswith('approval:\n- create_issue(title="A"): ran')
+    assert stderr.endswith('calls:\n- create_issue(title="A"): ran')
 
 
 def _dies_the_second_time(flag: Path) -> str:
@@ -366,7 +469,7 @@ def _dies_the_second_time(flag: Path) -> str:
 
 
 @pytest.mark.asyncio
-async def test_writes_dont_run_when_the_sandbox_fails_before_them(tmp_path: Path) -> None:
+async def test_calls_dont_run_when_the_sandbox_fails_before_them(tmp_path: Path) -> None:
     issues = _Issues()
     chat = _Chat(
         issues,
@@ -380,7 +483,7 @@ async def test_writes_dont_run_when_the_sandbox_fails_before_them(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_a_sandbox_that_fails_after_the_writes_says_they_ran(tmp_path: Path) -> None:
+async def test_a_sandbox_that_fails_after_the_calls_says_they_ran(tmp_path: Path) -> None:
     issues = _Issues()
     chat = _Chat(
         issues,

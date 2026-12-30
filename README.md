@@ -16,7 +16,7 @@ Inspired by Cloudflare's [Code Mode](https://blog.cloudflare.com/code-mode/) and
 - **Bake any Python package into the image** — extend the published base image with anything the model's code needs to `import`, no runtime `pip install` required. The sandbox reports what it has installed, so the model is told about it automatically.
 - **Cross-turn persistence via ADK Artifacts** — files the code creates or changes are saved as artifacts automatically, and `save_artifact` / `load_artifact` / `list_artifacts` are auto-injected and route through your configured `ArtifactService`.
 - **Tool results saved as artifacts** — on by default; every tool's result is persisted as a `code_mode.tool_result` artifact (with optional model-supplied name/description) so hosts can forward outputs and later turns can reload them. The code always gets the full result. Opt out with `save_tool_results_as_artifacts=False`.
-- **Approvals for writes** — a call whose tool needs confirmation (ADK's `require_confirmation`, or any `check_require_confirmation` that returns `True`) is a write. A block with writes asks the person once, listing every write and its arguments, then runs them exactly as shown. See [Writes and approvals](#writes-and-approvals).
+- **Approvals** — when a block uses a tool that needs confirmation (ADK's `require_confirmation`, or any `check_require_confirmation` that returns `True`), none of its calls run until the person answers. It asks once, then either runs as they approved it or not at all. See [Approvals](#approvals).
 - **Bounded stdout/stderr** — overflow lands in a session artifact instead of poisoning the prompt.
 - **Production-ready remote sandbox** — `RemoteBackend` connects to an isolated per-turn container over WebSocket, reused across the turn's `execute_code` calls. Deploy on any cloud platform (Cloud Run, Fargate, ACI, Kubernetes, Fly.io, etc.).
 - **Local development** — `UnsafeLocalDockerBackend` runs the sandbox against your local Docker daemon for fast iteration. **Not for production** — see [Safety](#-safety).
@@ -303,20 +303,24 @@ print(spilled[-2000:])
 
 A sandbox container is held open for one **turn** (one ADK invocation) and reused across that turn's `execute_code` calls, so cold start is paid at most once per turn. Python globals **and** the working directory persist across a turn's calls and reset between turns — use ADK Artifacts for cross-turn persistence. The container is released when the turn ends (via `await tool.release_invocation(...)` or `await tool.close()`, wired in [Usage](#-usage)) and destroyed by the platform, so no state survives into another turn or tenant.
 
-### Writes and approvals
+### Approvals
 
-A call is a write when its tool needs confirmation, even if it only reads: `FunctionTool(..., require_confirmation=True)`, an `McpToolset` with `require_confirmation`, or any tool whose `check_require_confirmation` returns `True` for the call. A write can't pause a running block, so every block runs as a dry run first:
+A tool needs approval when it needs confirmation, even if it only reads: `FunctionTool(..., require_confirmation=True)`, an `McpToolset` with `require_confirmation`, or any tool whose `check_require_confirmation` returns `True`. A block runs as the person approved it, or none of its calls run.
 
-1. **Dry run.** Other calls run, and code can use their results. Each write is recorded and returns a placeholder. Code can print a placeholder, or a key or attribute of one, but passing one to another call or using one in a condition or loop fails the block, and the error tells the model to move those calls to the next block. A block that fails or times out doesn't ask, and the writes it was holding don't run.
-2. **One approval per block.** A block with writes asks once, through ADK's `request_confirmation`. The confirmation's `hint` lists each write as a call, and its `payload` is `{"writes": [{"tool": "issues.create", "args": {...}}]}` for clients that render their own approval. Pass `build_approval_request` to build both yourself, e.g. to describe each write in words. The run pauses there, and everything the run's blocks did is saved in session state, including what their reads returned, so don't send that state to a client or accept it from one.
-3. **Approve.** ADK runs `execute_code` again with the person's answer. A fresh sandbox replays the run's earlier blocks with every call answered from the log, to rebuild the code's variables. The writes then run from the list exactly as shown, through the usual callbacks with `tool_context.tool_confirmation` set, stopping at the first failure. Last, this block is replayed the same way, so the model gets the real output.
-4. **Reject.** The same happens, except the listed writes don't run and each returns a placeholder that says it was rejected. The rest of the block runs: the dry run showed that nothing in it depends on a write's result.
+Before a block runs, code mode finds the tools its code uses. If none needs approval, the block runs normally: calls run straight away, and code can use their results. Otherwise:
 
-When a write didn't run or failed, or the replay did, the result lists each write that was waiting and what happened to it.
+1. **First pass.** The block runs with every call held, even reads, so nothing runs before the person answers and no read returns a value from before a change. Each call returns a placeholder. Code can print a placeholder, or a key or attribute of one, but passing one to another call or using one in a condition or loop fails the block, and the error tells the model to split it. A block that fails or times out doesn't ask.
+2. **One approval per block.** The block asks once, through ADK's `request_confirmation`. The confirmation's `hint` lists each call that needs approval, and its `payload` is `{"writes": [{"tool": "issues.create", "args": {...}}]}` for clients that render their own approval. Pass `build_approval_request` to build both yourself, e.g. to describe each call in words. The run pauses there, and everything the run's blocks did is saved in session state, including what their calls returned, so don't send that state to a client or accept it from one.
+3. **Approve.** ADK runs `execute_code` again with the person's answer. A fresh sandbox replays the run's earlier blocks with every call answered from the log, to rebuild the code's variables. Every call in the block then runs in order, exactly as recorded, through the usual callbacks with `tool_context.tool_confirmation` set, stopping at the first failure. Last, this block is replayed the same way, so the model gets the real output.
+4. **Reject.** None of the block's calls run, and the model is told which ones the person rejected. The variables from earlier blocks stay.
 
-If some of your tools write without needing confirmation, pass `is_write` to say which. Once a block has a write waiting for approval, its later calls to those tools wait too, so the block's writes stay in order, and code can't use their results until the next block. They aren't listed in the approval, and run whatever the person answers.
+When a call didn't run or failed, or the replay did, the result lists each of the block's calls and what happened to it.
 
-Before-tool callbacks run for a write in the dry run as well as when it runs, as they do in ADK's own confirmation flow, so a callback can refuse a write before the person is asked.
+`check_require_confirmation` is first called without arguments, to decide whether to hold the block. If your check depends on them, return `True` or raise when they're missing. When none of the calls the block made needs approval, they run without asking.
+
+Code can still hide a tool, e.g. behind `getattr`. That call is held when the code reaches it, and so is every call after it, but the ones before it have run.
+
+Before-tool callbacks run for a call in the first pass as well as when it runs, as they do in ADK's own confirmation flow, so a callback can refuse a call before the person is asked.
 
 ## 🏗️ Architecture
 

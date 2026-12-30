@@ -97,9 +97,7 @@ class RpcClient:
             if frame is None:
                 raise self._closed_error or ProtocolError("control pipe closed by host")
             if frame.pending:
-                return self._placeholder("result of {}", name)
-            if frame.rejected:
-                return self._placeholder("{} was rejected", name)
+                return self._placeholder(name)
             if frame.ok:
                 return frame.value
             err = frame.error
@@ -109,8 +107,8 @@ class RpcClient:
                 raise HTTPStatusError(err.message, err.status_code, err.body)
             raise ToolError(err.type, err.message, err.trace)
 
-    def _placeholder(self, text: str, name: str) -> Placeholder:
-        label = f"<{text.format(f'{name} #{len(self._placeholders) + 1}')}>"
+    def _placeholder(self, name: str) -> Placeholder:
+        label = f"<result of {name} #{len(self._placeholders) + 1}>"
         self._placeholders.add(label)
         return Placeholder(label)
 

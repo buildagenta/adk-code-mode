@@ -1,25 +1,27 @@
 # SPDX-FileCopyrightText: 2025-present Agenta <hello@buildagenta.com>
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Approvals for code blocks that make writes.
+"""Approvals for code blocks with calls that need the person's confirmation.
 
-A write is a call whose tool needs confirmation (``check_require_confirmation``), even
-one that only reads, so the model is told about calls that need approval, not writes.
-Every block runs as a dry run first: other calls run, and each write is held and answers
-with a placeholder. A block with writes then asks the person once, through ADK's
-``request_confirmation``, listing each write and its arguments. The run pauses
+A block runs as the person approved it, or none of its calls run. Before it runs,
+``used_tools`` finds the tools its code uses. If none needs confirmation now
+(``check_require_confirmation``), the block runs normally.
+
+Otherwise the block runs once with every call held, even reads: each is logged and
+answers with a placeholder, which code can print but not use. A read that ran before
+a held change would return old values, and a change that ran before the person rejected
+the block couldn't be undone. If the block finishes, it asks the person once, through
+ADK's ``request_confirmation``, listing the calls that need approval. The run pauses
 there, so everything the run's blocks did is saved in session state.
 
-A change that doesn't need confirmation (``is_write``) is held too when it comes after a
-write that does, so they run in order. It isn't listed, and runs whatever the person answers.
+Once the person answers, ADK runs ``execute_code`` again. A fresh sandbox replays the
+run's earlier blocks with every call answered from the log, to rebuild their variables.
+If the person approved, the held calls then run in order, stopping at the first failure,
+and this block is replayed the same way, so the model gets the real output. If they
+rejected it, none of its calls run.
 
-Once the person answers, ADK runs ``execute_code`` again with the same code. A fresh
-sandbox replays the run's earlier blocks with every call answered from the log, to
-rebuild their variables. The held writes then run in order, stopping at the first
-failure, without the listed ones if the person rejected them. Last, this block is
-replayed the same way, so the model gets the real output. A rejected write answers
-with a placeholder again, not an error: the dry run showed that nothing else in the
-block depends on its result, so the rest of the code runs.
+Code can hide a tool from ``used_tools``. The first call that turns out to need approval
+is held then, and so is every call after it, but the ones before it have run.
 """
 
 from __future__ import annotations
@@ -37,13 +39,7 @@ from adk_code_mode.tools.dispatcher import DispatchResult, LoggedCall
 # Session state: the run's blocks while a block waits for approval
 STATE_KEY = "adk_code_mode:approval"
 
-# Answers for writes that didn't run
-REJECTED = DispatchResult(
-    ok=False,
-    error_type="Rejected",
-    error_message="The person rejected this call, so it didn't run.",
-    rejected=True,
-)
+# The answer for calls after one that failed
 NOT_RUN = DispatchResult(
     ok=False,
     error_type="NotRun",
@@ -51,32 +47,38 @@ NOT_RUN = DispatchResult(
 )
 
 # Messages for the model
-WAITING = "This block has calls waiting for the person's approval."
+WAITING = "This block is waiting for the person's approval."
 STILL_WAITING = (
-    "An earlier block has calls waiting for the person's approval. Wait for their answer "
-    "before running more code."
+    "An earlier block is waiting for the person's approval. Wait for their answer before "
+    "running more code."
 )
-NOTHING_WAITING = "This code has no calls waiting for approval, so nothing ran."
+NOTHING_WAITING = "This code isn't waiting for approval, so nothing ran."
 NOT_REBUILT = (
     "The sandbox failed before this block's waiting calls ran, so none of them did, and "
     "the variables from earlier blocks are lost. You can run the code again."
 )
+VARIABLES_LOST = "The sandbox then failed, so the variables from earlier blocks are lost."
 
-# Headings for the model, each above a list of a block's held writes
+# Headings for the model, each above a list of a block's calls
 NOT_ASKED = (
-    "The person is only asked to approve a block's calls once it finishes without an "
-    "error, so these didn't run:"
+    "This block uses tools that need the person's approval ({tools}), so its calls wait for "
+    "their answer. They weren't asked, because the block has to finish without an error "
+    "first. What happened to its calls:"
 )
-ANSWERED = "What happened to the calls that waited for the person's approval:"
+REJECTED = (
+    "The person rejected this block, so the calls that waited for their answer didn't run. "
+    "What happened to its calls:"
+)
+ANSWERED = "What happened to this block's calls:"
 OUTPUT_LOST = (
-    "The person answered, but the sandbox failed while running the code again, so its "
-    "output and variables are lost. Don't run the code again. What happened to its calls:"
+    "The sandbox failed while running the code again, so its output and variables are lost. "
+    "Don't run the code again. What happened to its calls:"
 )
 
 
 @dataclass(frozen=True)
 class PendingWrite:
-    """One write waiting for the person's approval."""
+    """One call waiting for the person's approval."""
 
     tool: BaseTool
     path: str
@@ -103,9 +105,14 @@ class LoggedBlock:
     calls: list[LoggedCall]
 
     @property
-    def writes(self) -> list[LoggedCall]:
-        """The block's writes that were held for approval, in the order it made them."""
-        return [call for call in self.calls if call.result.pending]
+    def waiting(self) -> bool:
+        """Whether any of the block's calls was held."""
+        return any(call.result.pending for call in self.calls)
+
+    @property
+    def needing_approval(self) -> list[LoggedCall]:
+        """The calls the person must approve, in the order the block made them."""
+        return [call for call in self.calls if call.result.needs_approval]
 
 
 def save(call_id: str, blocks: list[LoggedBlock]) -> dict[str, Any]:
@@ -132,7 +139,7 @@ def load(saved: Any, call_id: str) -> list[LoggedBlock] | None:
 
 
 async def default_request(tool_context: ToolContext, writes: list[PendingWrite]) -> ApprovalRequest:
-    """List each write as a call, with its arguments for clients that render their own approval."""
+    """List each call with its arguments, for clients that render their own approval."""
     lines = [
         f"{index}. {format_write(write.path, write.args)}" for index, write in enumerate(writes, 1)
     ]
@@ -142,22 +149,26 @@ async def default_request(tool_context: ToolContext, writes: list[PendingWrite])
     )
 
 
-def describe_writes(heading: str, writes: Sequence[LoggedCall]) -> str:
-    """List a block's held writes for the model, with what happened to each one answered."""
-    lines = [f"- {format_write(write.name, write.args)}{_outcome(write)}" for write in writes]
+def describe_calls(heading: str, calls: Sequence[LoggedCall], *, rejected: bool = False) -> str:
+    """List a block's calls for the model, with what happened to each one."""
+    lines = [
+        f"- {format_write(call.name, call.args)}: {_outcome(call, rejected)}" for call in calls
+    ]
     return "\n".join([heading, *lines])
 
 
-def _outcome(write: LoggedCall) -> str:
-    if write.result.pending:
-        return ""
-    if write.result.ok:
-        return ": ran"
-    return f": {write.result.error_type}: {write.result.error_message}"
+def _outcome(call: LoggedCall, rejected: bool) -> str:
+    if rejected and call.result.needs_approval:
+        return "rejected"
+    if call.result.pending:
+        return "didn't run"
+    if call.result.ok:
+        return "ran"
+    return f"{call.result.error_type}: {call.result.error_message}"
 
 
 def format_write(path: str, args: dict[str, Any]) -> str:
-    """Render a write as a call, e.g. ``issues.create(title="Bug")``."""
+    """Render a call, e.g. ``issues.create(title="Bug")``."""
     rendered = ", ".join(
         f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in args.items()
     )
@@ -174,13 +185,14 @@ __all__ = [
     "REJECTED",
     "STATE_KEY",
     "STILL_WAITING",
+    "VARIABLES_LOST",
     "WAITING",
     "ApprovalRequest",
     "ApprovalRequestCallback",
     "LoggedBlock",
     "PendingWrite",
     "default_request",
-    "describe_writes",
+    "describe_calls",
     "format_write",
     "load",
     "save",

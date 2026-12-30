@@ -52,37 +52,51 @@ _KEY_ALIASES: dict[str, str | None] = {
     "property_ordering": None,
 }
 
-# Validation and annotation keywords worth showing a caller, in the order they
-# read best. These never reach the signature — no Python type expresses
-# `maxLength` — so the docstring is their only route to the model.
-#
-# Deliberately not surfaced: `not`, `if`/`then`/`else`, `dependentSchemas`,
-# `propertyNames`, `unevaluated*` and `contains` (as a schema). They express
-# conditional structure that reads as noise in a one-line summary, and none of
-# them appear in the OpenAPI documents this renders in practice. `$schema`,
-# `$id`, `$anchor`, `$comment` and `$vocabulary` describe the document rather
-# than the value.
-_CONSTRAINTS = (
-    "format",
-    "pattern",
-    "minLength",
-    "maxLength",
-    "minimum",
-    "maximum",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
-    "multipleOf",
-    "minItems",
-    "maxItems",
-    "uniqueItems",
-    "minContains",
-    "maxContains",
-    "minProperties",
-    "maxProperties",
-    "contentEncoding",
-    "contentMediaType",
-    "const",
-    "example",
+# Keywords the type expression, the prose or a dedicated phrase already carries.
+_RENDERED_ELSEWHERE = frozenset(
+    {
+        "type",
+        "nullable",
+        "enum",
+        "properties",
+        "required",
+        "items",
+        "prefixItems",
+        "additionalProperties",
+        "patternProperties",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "discriminator",
+        "title",
+        "description",
+        "default",
+        "examples",
+        "dependentRequired",
+        "deprecated",
+        "readOnly",
+        "writeOnly",
+    }
+)
+
+# Keywords that describe the document rather than the value. Every other keyword
+# reaches the stub, known or not, so don't add one here just because it's new.
+_OMITTED = frozenset(
+    {
+        "$anchor",
+        "$comment",
+        "$defs",
+        "$dynamicAnchor",
+        "$dynamicRef",
+        "$id",
+        "$ref",
+        "$schema",
+        "$vocabulary",
+        "definitions",
+        "externalDocs",
+        "xml",
+        "x-schema-id",
+    }
 )
 
 # Boolean annotations that change whether a caller should send a value at all.
@@ -95,6 +109,8 @@ _FLAGS = (
 # Guards against self-referential schemas, which recurse forever otherwise. Not a
 # size budget: the agent can always read the full stub with `help()`.
 _MAX_SCHEMA_DEPTH = 8
+
+_REF_PREFIXES = ("#/$defs/", "#/definitions/")
 
 Target = Literal["stub", "catalog"]
 
@@ -173,6 +189,36 @@ def _effective_schema(schema: Any) -> dict[str, Any]:
     return normalised
 
 
+def _inline_refs(node: Any, defs: dict[str, Any], seen: tuple[str, ...] = ()) -> Any:
+    """Replace each local ``$ref`` with its target; a recursive one stays as it is.
+
+    ``properties`` are left alone: each is a field of its own class.
+    """
+    if not defs:
+        return node
+    if isinstance(node, list):
+        return [_inline_refs(item, defs, seen) for item in node]
+    if not isinstance(node, dict):
+        return node
+    name = _ref_name(node, defs)
+    if name is not None and name not in seen:
+        siblings = {key: value for key, value in node.items() if key != "$ref"}
+        return _inline_refs({**defs[name], **siblings}, defs, (*seen, name))
+    return {
+        key: value if key == "properties" else _inline_refs(value, defs, seen)
+        for key, value in node.items()
+    }
+
+
+def _ref_name(schema: dict[str, Any], defs: dict[str, Any]) -> str | None:
+    """The ``defs`` key a local ``$ref`` points to, or None."""
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith(_REF_PREFIXES):
+        name = ref.split("/")[-1]
+        return name if name in defs else None
+    return None
+
+
 def _merge_schema(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     """Combine two schemas the way ``allOf`` means: properties accumulate.
 
@@ -237,6 +283,8 @@ def _schema_to_type(schema: Any) -> str:
                 lits.append("None")
             else:
                 return "Any"
+        if schema.get("nullable") and "None" not in lits:
+            lits.append("None")
         return "Literal[" + ", ".join(lits) + "]"
 
     ty = schema.get("type")
@@ -302,20 +350,29 @@ def _format_scalar(value: Any) -> str:
         return str(int(value))
     if isinstance(value, str):
         return value
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, default=str)
     return str(value)
 
 
-def _constraint_suffix(schema: dict[str, Any], *, include_default: bool = False) -> str:
-    """Render a schema's validation keywords as ``(minimum=1, maximum=7)``.
+def _constraint_suffix(
+    schema: dict[str, Any], *, include_default: bool = False, branches: bool = False, depth: int = 0
+) -> str:
+    """Render what the type expression can't say as ``(minimum=1, maximum=7)``.
 
-    Array constraints living on ``items`` are folded in under an ``items:``
-    prefix, so ``daysOfWeek`` shows its 1-7 bound rather than hiding it a level
-    down where the type expression has already collapsed to ``list[int]``.
+    Every keyword is rendered unless ``_RENDERED_ELSEWHERE`` or ``_OMITTED`` names
+    it. Schemas the type collapses, such as an array's items, are folded in under a
+    label. ``branches`` includes the object branches of a union or tuple, which a
+    parameter's docstring expands separately.
     """
-    parts = [f"{key}={_format_scalar(schema[key])}" for key in _CONSTRAINTS if key in schema]
+    parts = [
+        f"{key}={_format_scalar(value)}"
+        for key, value in schema.items()
+        if key not in _RENDERED_ELSEWHERE | _OMITTED
+    ]
     examples = schema.get("examples")
     if isinstance(examples, list) and examples:
-        parts.append("examples=" + ", ".join(_format_scalar(v) for v in examples[:2]))
+        parts.append("examples=" + ", ".join(_format_scalar(v) for v in examples))
     if include_default and "default" in schema:
         parts.append(f"default={_format_scalar(schema['default'])}")
     parts.extend(label for key, label in _FLAGS if schema.get(key) is True)
@@ -326,22 +383,36 @@ def _constraint_suffix(schema: dict[str, Any], *, include_default: bool = False)
         parts.extend(
             f"{name} requires {', '.join(needed)}" for name, needed in dependent.items() if needed
         )
-    pattern_properties = schema.get("patternProperties")
-    if isinstance(pattern_properties, dict) and pattern_properties:
-        parts.append("key patterns: " + ", ".join(pattern_properties))
-
-    items = schema.get("items")
-    if isinstance(items, dict):
-        item_schema = _effective_schema(items)
-        item_parts = [
-            f"{key}={_format_scalar(item_schema[key])}"
-            for key in _CONSTRAINTS
-            if key in item_schema
-        ]
-        if item_parts:
-            parts.append("items: " + ", ".join(item_parts))
-
+    if depth < _MAX_SCHEMA_DEPTH:
+        parts.extend(_nested_details(schema, branches=branches, depth=depth + 1))
     return f" ({', '.join(parts)})" if parts else ""
+
+
+def _nested_details(schema: dict[str, Any], *, branches: bool, depth: int) -> list[str]:
+    """Details of the schemas inside ``schema`` that have no line of their own."""
+    nested: list[tuple[str, Any]] = [("items", schema.get("items"))]
+    extra = schema.get("additionalProperties")
+    if isinstance(extra, dict) and extra:
+        label = f"other keys: {_schema_to_type(extra)}" if schema.get("properties") else "values"
+        nested.append((label, extra))
+    for pattern, value in (schema.get("patternProperties") or {}).items():
+        nested.append((f"keys matching {pattern}: {_schema_to_type(value)}", value))
+    slots = [(f"[{i}]", slot) for i, slot in enumerate(schema.get("prefixItems") or [])]
+    variants = schema.get("anyOf") or schema.get("oneOf") or []
+    for label, raw in [*slots, *((_schema_to_type(v), v) for v in variants)]:
+        if branches or not _effective_schema(raw).get("properties"):
+            nested.append((label, raw))
+
+    parts = []
+    for label, raw in nested:
+        sub = _effective_schema(raw)
+        text = " ".join(_prose(sub).split())
+        text += _constraint_suffix(sub, include_default=True, branches=branches, depth=depth)
+        if text:
+            parts.append(f"{label}: {text.strip()}")
+        elif ": " in label:
+            parts.append(label)
+    return parts
 
 
 def _prose(schema: dict[str, Any]) -> str:
@@ -511,14 +582,17 @@ def _describe_fields(schema: dict[str, Any], *, indent: str, depth: int = 0) -> 
     if prefix_lines:
         return prefix_lines
 
-    items = schema.get("items")
-    if isinstance(items, dict):
-        return _describe_fields(items, indent=indent, depth=depth + 1)
+    for key in ("items", "additionalProperties"):
+        if isinstance(schema.get(key), dict):
+            return _describe_fields(schema[key], indent=indent, depth=depth + 1)
     return lines
 
 
 def _format_docstring(
-    *, description: str, param_docs: list[tuple[str, dict[str, Any], str | None]]
+    *,
+    description: str,
+    param_docs: list[tuple[str, dict[str, Any], str | None]],
+    returns: str,
 ) -> str:
     lines: list[str] = []
     summary = (description or "").strip() or "Call the tool."
@@ -535,6 +609,8 @@ def _format_docstring(
             for extra in rest:
                 lines.append(f"        {extra}")
             lines.extend(_describe_fields(schema, indent="        "))
+    if returns:
+        lines.extend(["", "Returns:", *(f"    {line}" for line in returns.splitlines())])
     body = "\n    ".join(lines).replace("\\", "\\\\").replace('"""', '""\\"')
     return f'"""{body}\n    """'
 
@@ -542,9 +618,8 @@ def _format_docstring(
 # Names a generated class must not take: the stub's own imports.
 _TYPING_NAMES = frozenset({"Any", "Literal", "NotRequired", "TYPE_CHECKING", "TypedDict"})
 
-_REF_PREFIXES = ("#/$defs/", "#/definitions/")
-
-_Fields = tuple[tuple[str, str], ...]
+# Each field's key, type expression and details.
+_Fields = tuple[tuple[str, str, str], ...]
 
 
 def _pascal(raw: str) -> str:
@@ -560,13 +635,30 @@ def _is_object(schema: dict[str, Any]) -> bool:
 
 
 def _typed_dict_source(name: str, fields: _Fields, optional: bool) -> str:
-    """Class syntax, or the functional syntax when a key isn't an identifier."""
+    """Class syntax, or the functional syntax when a key isn't an identifier.
+
+    A field's details go in comments above it.
+    """
     total = ", total=False" if optional else ""
-    if all(key.isidentifier() and not keyword.iskeyword(key) for key, _ in fields):
-        body = "".join(f"\n    {key}: {ty}" for key, ty in fields)
+    is_class = all(key.isidentifier() and not keyword.iskeyword(key) for key, _, _ in fields)
+    body = ""
+    for key, ty, details in fields:
+        body += "".join(f"\n    # {line}" for line in details.splitlines())
+        body += f"\n    {key}: {ty}" if is_class else f"\n    {key!r}: {ty!r},"
+    if is_class:
         return f"class {name}(TypedDict{total}):{body}"
-    items = ", ".join(f"{key!r}: {ty!r}" for key, ty in fields)
-    return f"{name} = TypedDict({name!r}, {{{items}}}{total})"
+    return f"{name} = TypedDict({name!r}, {{{body}\n}}{total})"
+
+
+def _response_details(raw: Any, defs: dict[str, Any], *, names: str) -> str:
+    """A response schema's prose and constraints, unless its title only repeats ``names``."""
+    schema = _effective_schema(_inline_refs(raw, defs))
+    prose = _prose(schema)
+    if not schema.get("description") and _pascal(prose) in re.findall(r"\w+", names):
+        prose = ""
+    lines = [line.strip() for line in prose.splitlines() if line.strip()]
+    details = "\n".join(lines) + _constraint_suffix(schema, include_default=True, branches=True)
+    return details.strip()
 
 
 def _referenced_defs(schema: Any, defs: dict[str, Any]) -> dict[str, Any]:
@@ -578,12 +670,10 @@ def _referenced_defs(schema: Any, defs: dict[str, Any]) -> dict[str, Any]:
             for item in node:
                 visit(item)
         elif isinstance(node, dict):
-            ref = node.get("$ref")
-            if isinstance(ref, str) and ref.startswith(_REF_PREFIXES):
-                name = ref.split("/")[-1]
-                if name in defs and name not in found:
-                    found[name] = defs[name]
-                    visit(defs[name])
+            name = _ref_name(node, defs)
+            if name is not None and name not in found:
+                found[name] = defs[name]
+                visit(defs[name])
             for value in node.values():
                 visit(value)
 
@@ -603,6 +693,8 @@ class _ModuleTypes:
 
     def __init__(self, taken: set[str]) -> None:
         self.sources: dict[str, str] = {}
+        # Each class's field types, apart from the prose in its source.
+        self._field_types: dict[str, str] = {}
         self._by_shape: dict[str, str] = {}
         # Shared by every module, so a name means one class across the catalog.
         self._taken = taken
@@ -615,7 +707,7 @@ class _ModuleTypes:
             for word in re.findall(r"\w+", text):
                 if word in self.sources and word not in names:
                     names[word] = None
-                    visit(self.sources[word])
+                    visit(self._field_types[word])
 
         visit(type_expr)
         return tuple(self.sources[name] for name in names)
@@ -640,7 +732,7 @@ class _ModuleTypes:
         if depth >= _MAX_SCHEMA_DEPTH:
             return "Any"
         ty = schema.get("type")
-        ref = schema.get("$ref")
+        ref = _ref_name(schema, defs)
         variants = schema.get("anyOf") or schema.get("oneOf")
         extra = schema.get("additionalProperties")
         title = schema.get("title")
@@ -650,9 +742,8 @@ class _ModuleTypes:
                 sub, short=short, parent=parent, defs=defs, depth=depth + 1, own=own
             )
 
-        if isinstance(ref, str) and ref.startswith(_REF_PREFIXES) and ref.split("/")[-1] in defs:
-            name = ref.split("/")[-1]
-            parts = [self._ref(name, defs[name], parent=parent, defs=defs, depth=depth)]
+        if ref is not None:
+            parts = [self._ref(ref, defs[ref], parent=parent, defs=defs, depth=depth)]
         elif "enum" in schema:
             return _schema_to_type(schema)
         elif isinstance(variants, list) and variants:
@@ -697,6 +788,10 @@ class _ModuleTypes:
         self.sources[name] = ""  # Taken; the source follows once the fields are rendered.
         return name
 
+    def _define(self, name: str, fields: _Fields, optional: bool) -> None:
+        self.sources[name] = _typed_dict_source(name, fields, optional)
+        self._field_types[name] = " ".join(ty for _, ty, _ in fields)
+
     def _fields(
         self, schema: dict[str, Any], *, parent: str, defs: dict[str, Any], depth: int
     ) -> tuple[_Fields, bool]:
@@ -705,7 +800,10 @@ class _ModuleTypes:
         fields = []
         for key, raw in schema["properties"].items():
             ty = self.type_of(raw, short=_pascal(key), parent=parent, defs=defs, depth=depth + 1)
-            fields.append((key, f"NotRequired[{ty}]" if required and key not in required else ty))
+            details = _response_details(raw, defs, names=f"{_pascal(key)} {ty}")
+            if required and key not in required:
+                ty = f"NotRequired[{ty}]"
+            fields.append((key, ty, details))
         return tuple(fields), not required
 
     def _object(
@@ -722,7 +820,7 @@ class _ModuleTypes:
         if share and shape in self._by_shape:
             return self._by_shape[shape]
         name = self._claim(candidates)
-        self.sources[name] = _typed_dict_source(name, fields, optional)
+        self._define(name, fields, optional)
         if share:
             self._by_shape[shape] = name
         return name
@@ -739,7 +837,7 @@ class _ModuleTypes:
         if shape not in self._by_shape:
             cls = self._by_shape[shape] = self._claim([_pascal(name), parent + _pascal(name)])
             fields, optional = self._fields(target, parent=cls, defs=defs, depth=depth)
-            self.sources[cls] = _typed_dict_source(cls, fields, optional)
+            self._define(cls, fields, optional)
             self._by_shape.setdefault(repr((fields, optional)), cls)
         return self._by_shape[shape]
 
@@ -916,22 +1014,24 @@ def _render_tool(nt: NamespacedTool, types: _ModuleTypes) -> RenderedTool:
         description = declaration.description
     elif nt.resolved.tool.description:
         description = nt.resolved.tool.description
-    docstring = _format_docstring(description=description, param_docs=param_docs)
-
     tool = nt.resolved.tool
     inner = tool._wrapped if isinstance(tool, ToolResultArtifactTool) else tool
     response = response_schema(inner) or getattr(declaration, "response_json_schema", None)
     return_type = "Any"
+    returns = ""
     if isinstance(response, dict) and response:
         defs = {**(response.get("definitions") or {}), **(response.get("$defs") or {})}
         short = _pascal(nt.attribute) + "Response"
         return_type = types.type_of(response, short=short, parent="", defs=defs, own=True)
+        returns = _response_details(response, defs, names=return_type)
 
     return RenderedTool(
         attribute=nt.attribute,
         dotted_path=nt.dotted_path,
         namespace=nt.namespace,
-        docstring=docstring,
+        docstring=_format_docstring(
+            description=description, param_docs=param_docs, returns=returns
+        ),
         params=tuple(params),
         return_type=return_type,
         types=types.uses(return_type),

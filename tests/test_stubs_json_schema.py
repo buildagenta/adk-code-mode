@@ -8,14 +8,15 @@ Format-Annotation and Content vocabularies) plus the OpenAPI 3.0 dialect's
 `nullable` and singular `example`, since OpenAPI documents are what tools are
 built from in practice.
 
-The contract each test asserts is the same: information a caller needs in order
-to construct a valid argument must reach the generated stub, because the stub
-and its docstring are the whole of what the model sees. A keyword that is
-deliberately not surfaced is asserted as such in `TestDeliberateOmissions`, so
-the decision is visible rather than looking like an oversight.
+The contract each test asserts is the same: everything the schema says about a
+value must reach the generated stub, because the stub and its docstring are the
+whole of what the model sees. ``TestEveryKeywordReachesTheStub`` holds that for
+every keyword, for parameters and responses.
 """
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 from google.adk.tools.base_tool import BaseTool
 from google.genai import types as genai_types
@@ -25,24 +26,33 @@ from adk_code_mode.tools.normaliser import ResolvedTool
 
 
 class _SchemaTool(BaseTool):
-    def __init__(self, name: str, *, schema: dict[str, object]) -> None:
+    def __init__(
+        self, name: str, *, schema: dict[str, object], response: dict[str, object] | None = None
+    ) -> None:
         super().__init__(name=name, description="Tool.")
         self._schema = schema
+        self._response = response
 
     def _get_declaration(self) -> genai_types.FunctionDeclaration | None:
         return genai_types.FunctionDeclaration(
             name=self.name,
             description=self.description,
             parameters_json_schema=self._schema,
+            response_json_schema=self._response,
         )
 
 
-def _render(properties: dict[str, object], *, required: list[str] | None = None) -> str:
+def _render(
+    properties: dict[str, object],
+    *,
+    required: list[str] | None = None,
+    response: dict[str, object] | None = None,
+) -> str:
     """Render a one-tool stub whose body is the given properties."""
     schema: dict[str, object] = {"type": "object", "properties": properties}
     if required:
         schema["required"] = required
-    tool = _SchemaTool("op", schema=schema)
+    tool = _SchemaTool("op", schema=schema, response=response)
     resolved = [ResolvedTool(tool=tool, toolset=None)]
     return stubs.render_tool_source(stubs.render_tool(namespacing.build(resolved)[0]))
 
@@ -116,7 +126,7 @@ class TestValidationVocabularyNumeric:
             }
         )
         assert "daysOfWeek: list[int]" in source
-        assert "items: minimum=1, maximum=7" in source
+        assert "items: (minimum=1, maximum=7)" in source
 
 
 class TestValidationVocabularyString:
@@ -275,7 +285,7 @@ class TestApplicatorVocabulary:
 
     def test_pattern_properties_keys_are_stated(self) -> None:
         source = _render({"env": {"type": "object", "patternProperties": {"^[A-Z_]+$": {}}}})
-        assert "key patterns: ^[A-Z_]+$" in source
+        assert "keys matching ^[A-Z_]+$: Any" in source
 
     def test_allof_wrapped_ref_keeps_description_and_properties(self) -> None:
         """OpenAPI 3.0 spells a nullable `$ref` this way; the wrapper must not
@@ -606,120 +616,77 @@ class TestOpenApiDialect:
         assert "minItems=1" in source
 
 
-class TestDeliberateOmissions:
-    """Keywords intentionally not rendered.
+class TestEveryKeywordReachesTheStub:
+    """Every keyword reaches the stub, for parameters and responses alike.
 
-    They express conditional or document-level structure that reads as noise in
-    a one-line summary, and none appear in the OpenAPI documents this renders in
-    practice. Listed here so the choice stays visible.
+    The keyword list is read from the meta-schemas, so a new one fails here
+    until it is rendered or named in ``stubs._OMITTED``.
     """
 
-    def test_conditional_and_document_keywords_are_not_rendered(self) -> None:
-        source = _render(
+    # A schema using each keyword, and the text that shows the keyword arrived.
+    # Any other keyword is tried with a marker value, as an unknown one would be.
+    SAMPLES: dict[str, tuple[dict[str, object], str]] = {
+        "additionalProperties": (
+            {"type": "object", "additionalProperties": {"type": "string", "format": "marker"}},
+            "values: (format=marker)",
+        ),
+        "allOf": ({"allOf": [{"type": "string", "format": "marker"}]}, "format=marker"),
+        "anyOf": (
+            {"anyOf": [{"type": "string", "format": "marker"}, {"type": "null"}]},
+            "str: (format=marker)",
+        ),
+        "oneOf": (
+            {"oneOf": [{"type": "string", "format": "marker"}, {"type": "integer"}]},
+            "str: (format=marker)",
+        ),
+        "items": (
+            {"type": "array", "items": {"type": "string", "description": "marker"}},
+            "items: marker",
+        ),
+        "prefixItems": (
+            {"type": "array", "prefixItems": [{"type": "string", "description": "marker"}]},
+            "[0]: marker",
+        ),
+        "patternProperties": (
+            {"type": "object", "patternProperties": {"^x": {"type": "string"}}},
+            "keys matching ^x: str",
+        ),
+        "properties": (
+            {"type": "object", "properties": {"marker": {"type": "string"}}},
+            "marker: str",
+        ),
+        "required": (
+            {"type": "object", "properties": {"a": {}, "b": {}}, "required": ["a"]},
+            "equired",
+        ),
+        "dependentRequired": (
+            {"type": "object", "dependentRequired": {"a": ["b"]}},
+            "a requires b",
+        ),
+        "type": ({"type": "integer"}, "int"),
+        "nullable": ({"type": "string", "enum": ["a"], "nullable": True}, "None"),
+        "enum": ({"type": "string", "enum": ["marker"]}, "Literal['marker'"),
+        "title": ({"type": "string", "title": "marker"}, "marker"),
+        "description": ({"type": "string", "description": "marker"}, "marker"),
+        "default": ({"type": "string", "default": "marker"}, "marker"),
+        "examples": ({"type": "string", "examples": ["a", "b", "marker"]}, "marker"),
+        "deprecated": ({"type": "string", "deprecated": True}, "deprecated"),
+        "readOnly": ({"type": "string", "readOnly": True}, "read-only"),
+        "writeOnly": ({"type": "string", "writeOnly": True}, "write-only"),
+        "discriminator": (
             {
-                "x": {
-                    "type": "string",
-                    "$comment": "internal note",
-                    "$anchor": "thing",
-                    "not": {"const": "banned"},
-                    "if": {"const": "a"},
-                    "then": {"const": "b"},
-                    "propertyNames": {"pattern": "^x"},
-                    "unevaluatedProperties": False,
-                }
-            }
-        )
-        for absent in ("internal note", "$anchor", "unevaluatedProperties", "propertyNames"):
-            assert absent not in source
-
-    def test_an_unrenderable_schema_still_produces_a_callable_stub(self) -> None:
-        source = _render({"x": {"not": {"type": "string"}}})
-        assert "def op(" in source
-        assert "x: Any | None = _MISSING" in source
-
-
-class TestKeywordSetIsFullyAccountedFor:
-    """Every keyword in the 2020-12 vocabularies is a deliberate decision.
-
-    The keyword list is read from the meta-schemas rather than hard-coded here,
-    so a keyword this renderer has never considered cannot slip through as an
-    oversight — it fails this test until it is placed in one bucket or the
-    other.
-    """
-
-    # Keywords that reach the generated stub, in its type expression or its
-    # docstring. Every Validation and Meta-Data keyword is here: between them
-    # they are what describes the shape of a value a caller has to construct.
-    HANDLED = {
-        # Applicator
-        "additionalProperties",
-        "allOf",
-        "anyOf",
-        "items",
-        "oneOf",
-        "patternProperties",
-        "prefixItems",
-        "properties",
-        # Validation
-        "const",
-        "dependentRequired",
-        "enum",
-        "exclusiveMaximum",
-        "exclusiveMinimum",
-        "maxContains",
-        "maxItems",
-        "maxLength",
-        "maxProperties",
-        "maximum",
-        "minContains",
-        "minItems",
-        "minLength",
-        "minProperties",
-        "minimum",
-        "multipleOf",
-        "pattern",
-        "required",
-        "type",
-        "uniqueItems",
-        # Meta-Data
-        "default",
-        "deprecated",
-        "description",
-        "examples",
-        "readOnly",
-        "title",
-        "writeOnly",
-        # Format-Annotation and Content
-        "format",
-        "contentEncoding",
-        "contentMediaType",
+                "discriminator": {"propertyName": "kind"},
+                "oneOf": [
+                    {"type": "object", "properties": {"kind": {"const": "marker"}}},
+                    {"type": "object", "properties": {"kind": {"const": "other"}}},
+                ],
+            },
+            "marker",
+        ),
     }
 
-    # Core keywords describe the document, not the value — and ADK resolves
-    # `$ref` before a declaration reaches us. The applicator keywords here
-    # express conditional structure with no useful one-line rendering, and
-    # `unevaluated*`/`contentSchema` only make sense alongside those.
-    OMITTED = {
-        "$anchor",
-        "$comment",
-        "$defs",
-        "$dynamicAnchor",
-        "$dynamicRef",
-        "$id",
-        "$ref",
-        "$schema",
-        "$vocabulary",
-        "contains",
-        "dependentSchemas",
-        "else",
-        "if",
-        "not",
-        "propertyNames",
-        "then",
-        "unevaluatedItems",
-        "unevaluatedProperties",
-        "contentSchema",
-    }
+    # OpenAPI's own keywords, and extensions in common use.
+    OPENAPI = {"nullable", "discriminator", "example", "x-enum-descriptions"}
 
     @staticmethod
     def _spec_keywords() -> set[str]:
@@ -741,21 +708,35 @@ class TestKeywordSetIsFullyAccountedFor:
             keywords.update(contents.get("properties") or {})
         return keywords
 
-    def test_every_spec_keyword_is_either_handled_or_knowingly_omitted(self) -> None:
-        spec = self._spec_keywords()
-        classified = self.HANDLED | self.OMITTED
-        assert spec - classified == set(), "unclassified JSON Schema keywords"
-        assert classified - spec == set(), "classified keywords that are not in the spec"
-
-    def test_every_validation_and_metadata_keyword_is_handled(self) -> None:
-        """The two vocabularies that describe a value, as opposed to the
-        document or a conditional, must be fully covered."""
-        from jsonschema_specifications import REGISTRY
-
-        base = "https://json-schema.org/draft/2020-12/meta/"
-        for vocabulary in ("validation", "meta-data"):
-            contents = REGISTRY.get_or_retrieve(base + vocabulary).value.contents
-            keywords = set(contents.get("properties") or {})
-            assert keywords <= self.HANDLED, (
-                f"{vocabulary} keywords missing: {keywords - self.HANDLED}"
+    def _missing(self, render: Callable[[dict[str, object]], str]) -> set[str]:
+        """Keywords that leave no trace in what ``render`` returns for a schema."""
+        missing = set()
+        for keyword in (self._spec_keywords() | self.OPENAPI) - stubs._OMITTED:
+            schema, expected = self.SAMPLES.get(
+                keyword, ({"type": "string", keyword: "marker"}, f"{keyword}=marker")
             )
+            if expected not in render(schema):
+                missing.add(keyword)
+        return missing
+
+    def test_parameters(self) -> None:
+        assert self._missing(lambda schema: _render({"x": schema})) == set()
+
+    def test_responses(self) -> None:
+        def render(schema: dict[str, object]) -> str:
+            return _render({}, response={"type": "object", "properties": {"x": schema}})
+
+        assert self._missing(render) == set()
+
+    def test_top_level_response(self) -> None:
+        assert self._missing(lambda schema: _render({}, response=schema)) == set()
+
+    def test_document_keywords_are_omitted(self) -> None:
+        source = _render({"x": {"type": "string", "$comment": "internal note", "$anchor": "thing"}})
+        assert "internal note" not in source
+        assert "thing" not in source
+
+    def test_an_unrenderable_schema_still_produces_a_callable_stub(self) -> None:
+        source = _render({"x": {"not": {"type": "string"}}})
+        assert "x: Any | None = _MISSING" in source
+        assert 'not={"type": "string"}' in source

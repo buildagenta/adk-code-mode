@@ -312,7 +312,7 @@ def test_render_tool_expands_nested_object_properties() -> None:
     source = _stub_source(ns[0])
     assert "conditions: dict[str, Any] | None" in source
     assert "daysOfWeek: list[int] - Days of the week (1=Monday, 7=Sunday)." in source
-    assert "items: minimum=1, maximum=7" in source
+    assert "items: (minimum=1, maximum=7)" in source
     assert "timeRange: dict[str, Any]" in source
     assert "from: str (example=18:00)" in source
     assert "to: str" in source
@@ -542,10 +542,12 @@ def test_mcp_output_schema_becomes_typed_dict_return_type() -> None:
         "    cursor: str | None\n"
         "    raw: Any\n"
         "    pair: list[str | int]",
-        "BookingsItem = TypedDict('BookingsItem', "
-        "{'id': 'str', 'status': \"Literal['open', 'closed']\", "
-        "'guest': 'NotRequired[Guest | None]', "
-        "'first-name': 'NotRequired[str | None]'})",
+        "BookingsItem = TypedDict('BookingsItem', {\n"
+        "    'id': 'str',\n"
+        "    'status': \"Literal['open', 'closed']\",\n"
+        "    'guest': 'NotRequired[Guest | None]',\n"
+        "    'first-name': 'NotRequired[str | None]',\n"
+        "})",
         "class Guest(TypedDict, total=False):\n    name: str",
     )
     source = stubs.render_tool_source(rt)
@@ -721,3 +723,76 @@ def test_return_type_without_objects_or_schema() -> None:
     assert ping_rt.types == ()
     assert rows_rt.signature_for("stub") == "def rows() -> list[RowsResponseItem]:"
     assert "TYPE_CHECKING" not in _stub_source(_build([(rows, None)])[0])
+
+
+def test_response_field_details_reach_the_stub() -> None:
+    owner = {
+        "title": "Owner",
+        "type": "object",
+        "description": "Who looks after the parcel.",
+        "properties": {"name": {"type": "string", "title": "Name"}},
+    }
+    tool = _SchemaTool(
+        "get_parcel",
+        description="Get a parcel.",
+        response={
+            "title": "Parcel",
+            "description": "A parcel in transit.",
+            "type": "object",
+            "properties": {
+                "transitMinutes": {
+                    "type": "integer",
+                    "description": "Time in transit.\n\n`-1` means it hasn't left. See Depot.",
+                    "minimum": -1,
+                },
+                "owner": {"$ref": "#/$defs/Owner"},
+                "past-owners": {"type": "array", "items": {"$ref": "#/$defs/Owner"}},
+                "outcome": {"type": "string", "enum": ["lost", "found"], "nullable": True},
+            },
+            "$defs": {"Owner": owner},
+        },
+    )
+    depot = _SchemaTool(
+        "get_depot",
+        description="Get a depot.",
+        response={"title": "Depot", "type": "object", "properties": {"id": {"type": "string"}}},
+    )
+    rt, _ = stubs.render_tools(_build([(tool, None), (depot, None)]))
+    # `Depot`, named only in prose, isn't among the types.
+    assert rt.types == (
+        "Parcel = TypedDict('Parcel', {\n"
+        "    # Time in transit.\n"
+        "    # `-1` means it hasn't left. See Depot. (minimum=-1)\n"
+        "    'transitMinutes': 'int',\n"
+        "    # Who looks after the parcel.\n"
+        "    'owner': 'Owner',\n"
+        "    # (items: Who looks after the parcel.)\n"
+        "    'past-owners': 'list[Owner]',\n"
+        "    'outcome': \"Literal['lost', 'found', None]\",\n"
+        "}, total=False)",
+        "class Owner(TypedDict, total=False):\n    name: str",
+    )
+    assert "Returns:\n        A parcel in transit." in rt.docstring
+    _load_stub(stubs.render_tool_source(rt))
+
+
+def test_same_fields_with_different_descriptions_are_different_classes() -> None:
+    def point(description: str) -> dict[str, object]:
+        return {
+            "type": "object",
+            "properties": {"at": {"type": "string", "description": description}},
+        }
+
+    tool = _SchemaTool(
+        "get_trip",
+        description="Trip.",
+        response={
+            "type": "object",
+            "properties": {"start": point("When it left."), "end": point("When it arrived.")},
+        },
+    )
+    rt = stubs.render_tool(_build([(tool, None)])[0])
+    assert rt.types[1:] == (
+        "class Start(TypedDict, total=False):\n    # When it left.\n    at: str",
+        "class End(TypedDict, total=False):\n    # When it arrived.\n    at: str",
+    )

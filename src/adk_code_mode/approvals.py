@@ -16,9 +16,13 @@ there, so everything the run's blocks did is saved in session state.
 
 Once the person answers, ADK runs ``execute_code`` again. A fresh sandbox replays the
 run's earlier blocks with every call answered from the log, to rebuild their variables.
-If the person approved, the held calls then run in order, stopping at the first failure,
-and this block is replayed the same way, so the model gets the real output. If they
-rejected it, none of its calls run.
+If the person approved, this block then runs for real. A held call runs when the code
+makes it again, so code that takes another path than it did with placeholders stops
+before a call the person didn't see. It also stops at the first failure. If they rejected
+it, none of its calls run.
+
+Random values and times would change a call's arguments between runs, so when any of the
+turn's tools can need approval, each block keeps the ones it started with.
 
 Code can hide a tool from ``used_tools``. The first call that turns out to need approval
 is held then, and so is every call after it, but the ones before it have run.
@@ -34,17 +38,11 @@ from typing import Any
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
 
+from adk_code_mode.runtime.protocol import RunFrame
 from adk_code_mode.tools.dispatcher import DispatchResult, LoggedCall
 
 # Session state: the run's blocks while a block waits for approval
 STATE_KEY = "adk_code_mode:approval"
-
-# The answer for calls after one that failed
-NOT_RUN = DispatchResult(
-    ok=False,
-    error_type="NotRun",
-    error_message="This call didn't run because an earlier one in the block failed.",
-)
 
 # Messages for the model
 WAITING = "This block is waiting for the person's approval."
@@ -71,8 +69,8 @@ REJECTED = (
 )
 ANSWERED = "What happened to this block's calls:"
 OUTPUT_LOST = (
-    "The sandbox failed while running the code again, so its output and variables are lost. "
-    "Don't run the code again. What happened to its calls:"
+    "The sandbox failed while running this block, so its output and variables are lost. Don't "
+    "repeat the calls that ran. What happened to its calls:"
 )
 
 
@@ -101,7 +99,7 @@ ApprovalRequestCallback = Callable[[ToolContext, list[PendingWrite]], Awaitable[
 class LoggedBlock:
     """One block the run executed and every call it made."""
 
-    code: str
+    run: RunFrame
     calls: list[LoggedCall]
 
     @property
@@ -126,7 +124,7 @@ def load(saved: Any, call_id: str) -> list[LoggedBlock] | None:
         return None
     return [
         LoggedBlock(
-            code=block["code"],
+            run=RunFrame(**block["run"]),
             calls=[
                 LoggedCall(
                     name=call["name"], args=call["args"], result=DispatchResult(**call["result"])
@@ -180,7 +178,6 @@ __all__ = [
     "NOTHING_WAITING",
     "NOT_ASKED",
     "NOT_REBUILT",
-    "NOT_RUN",
     "OUTPUT_LOST",
     "REJECTED",
     "STATE_KEY",

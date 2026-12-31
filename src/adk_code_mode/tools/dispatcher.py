@@ -91,27 +91,42 @@ class LoggedCall:
     result: DispatchResult
 
 
+# The answer for a call after one that stopped its approved block
+_NOT_RUN = DispatchResult(
+    ok=False,
+    error_type="NotRun",
+    error_message="This call didn't run because an earlier one in the block failed.",
+)
+
+# What happened to an approved call that never finished
+_STOPPED = DispatchResult(
+    ok=False,
+    error_type="Stopped",
+    error_message="This call was stopped partway, so check whether it took effect.",
+)
+
+
 class Answers:
-    """Answers a replayed block's calls from an earlier run's log, in order."""
+    """Answers a replayed block's calls from the log of its first run.
 
-    def __init__(self, calls: list[LoggedCall]) -> None:
-        self._results: dict[str, list[DispatchResult]] = {}
-        for call in calls:
-            self._results.setdefault(_call_key(call.name, call.args), []).append(call.result)
+    With ``approved``, the calls that waited for the person run when the code makes them,
+    until one fails or isn't in the log.
+    """
 
-    def answer(self, name: str, args: dict[str, Any]) -> DispatchResult:
-        """Return the next logged result for this call, or an error if it wasn't logged."""
-        results = self._results.get(_call_key(name, args))
-        if results:
-            return results.pop(0)
-        return DispatchResult(
-            ok=False,
-            error_type="ReplayMismatch",
-            error_message=(
-                f"`{name}` wasn't called with these arguments when this code first ran, "
-                "so it didn't run."
-            ),
-        )
+    def __init__(self, calls: list[LoggedCall], *, approved: bool = False) -> None:
+        self.calls = list(calls)
+        self.approved = approved
+        self.stopped = False
+        self._unused = list(range(len(calls)))
+
+    def take(self, name: str, args: dict[str, Any]) -> int | None:
+        """Return the index of the next logged call like this one, or ``None``."""
+        key = _call_key(name, args)
+        for index in self._unused:
+            if _call_key(self.calls[index].name, self.calls[index].args) == key:
+                self._unused.remove(index)
+                return index
+        return None
 
 
 def _call_key(name: str, args: dict[str, Any]) -> str:
@@ -226,14 +241,46 @@ class Dispatcher:
     ) -> DispatchResult:
         """Resolve and run one tool call, then report it to ``on_tool_call``. Never raises.
 
-        With ``answers``, the call is answered from the log instead of run. One that needs
-        approval is held unless ``confirmed``. Neither is reported, nor is a call cancelled
-        along with its block.
+        With ``answers``, the call is answered from the log, or runs if the person approved
+        it. One that needs approval is held unless ``confirmed``. An answered or held call
+        isn't reported, nor is one cancelled along with its block.
         """
         if self._answers is not None:
-            result = self._answers.answer(name, args)
-            self.calls.append(LoggedCall(name=name, args=args, result=result))
-            return result
+            result = await self._answer(self._answers, name, args, timeout)
+        else:
+            result = await self._call(name, args, timeout, confirmed)
+        logged = replace(result, response=json_safe(result.response))
+        self.calls.append(LoggedCall(name=name, args=args, result=logged))
+        return result
+
+    async def _answer(
+        self, answers: Answers, name: str, args: dict[str, Any], timeout: float | None
+    ) -> DispatchResult:
+        index = answers.take(name, args)
+        if index is None:
+            answers.stopped = True
+            return DispatchResult(
+                ok=False,
+                error_type="ReplayMismatch",
+                error_message=(
+                    f"`{name}` wasn't called with these arguments when this code first ran, "
+                    "so it didn't run."
+                ),
+            )
+        logged = answers.calls[index]
+        if not (answers.approved and logged.result.pending):
+            return logged.result
+        if answers.stopped:
+            return _NOT_RUN
+        answers.calls[index] = replace(logged, result=_STOPPED)
+        result = await self._call(name, args, timeout, confirmed=True)
+        answers.calls[index] = replace(logged, result=result)
+        answers.stopped = answers.stopped or not result.ok
+        return result
+
+    async def _call(
+        self, name: str, args: dict[str, Any], timeout: float | None, confirmed: bool
+    ) -> DispatchResult:
         started = time.monotonic()
         try:
             nt = self._registry.resolve_call(name)
@@ -243,8 +290,6 @@ class Dispatcher:
         else:
             result = await self._run(nt.resolved.tool, args, timeout, confirmed)
             path = nt.dotted_path
-        logged = replace(result, response=json_safe(result.response))
-        self.calls.append(LoggedCall(name=name, args=args, result=logged))
         if not result.pending:
             await self._report(path, args, result, time.monotonic() - started)
         return result

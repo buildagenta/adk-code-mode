@@ -259,7 +259,7 @@ async def _run_one_block(
     pump_task = asyncio.create_task(_pump_ws_to_reader(ws, bridge_reader))
     try:
         stdout_text, stderr_text, exit_code, background_work = await loop.run_in_executor(
-            None, run_block, run_frame.code, globs
+            None, run_block, run_frame, globs
         )
     finally:
         pump_task.cancel()

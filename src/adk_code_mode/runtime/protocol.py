@@ -58,9 +58,15 @@ class ReadyFrame:
 
 @dataclass(frozen=True)
 class RunFrame:
-    """Host → sandbox. Instructs the sandbox to execute the given code."""
+    """Host → sandbox. Instructs the sandbox to execute the given code.
+
+    ``seed`` is set when the code may meet a placeholder or run again. It gets the same
+    random values, and the time ``now``, each time.
+    """
 
     code: str = ""
+    seed: str | None = None
+    now: float = 0.0
     kind: Literal["run"] = "run"
 
 

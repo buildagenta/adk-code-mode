@@ -28,6 +28,7 @@ import enum
 import logging
 import mimetypes
 import os
+import secrets
 import shutil
 import tempfile
 import threading
@@ -71,7 +72,6 @@ from adk_code_mode.tools.dispatcher import (
     Answers,
     DispatchResult,
     Dispatcher,
-    LoggedCall,
     ToolCallCallback,
 )
 from adk_code_mode.workspace.files import hash_file, walk_workspace
@@ -157,11 +157,11 @@ _DESCRIPTION_ERRORS = (
 _DESCRIPTION_APPROVALS = (
     " Some tools need the person's approval: usually ones that change something, but "
     "sometimes reads too. When a block uses one, none of its calls run until the person "
-    "answers, so code can print a call's result, but passing it to another call or using "
-    "it in a condition or loop fails the block. Get what you need in one block, then make "
-    "the calls that need approval in the next. The person approves or rejects the whole "
-    "block: either all its calls run in order, or none do. In any other block, calls run "
-    "straight away and can use each other's results."
+    "answers, so code can print a call's result, but passing it to another call, checking "
+    "its value or type, or using it in a condition or loop fails the block. Get what you "
+    "need in one block, then make the calls that need approval in the next. The person "
+    "approves or rejects the whole block: it runs as they approved it, or none of its calls "
+    "run. In any other block, calls run straight away and can use each other's results."
 )
 
 
@@ -448,30 +448,33 @@ class ExecuteCodeTool(BaseTool):
         invocation_id = tool_context.invocation_id
         turn = self._turns.get(invocation_id)
         if turn is None:
-            ns_tools = await self._get_or_resolve_tools(tool_context)
-            turn = await self._create_turn(invocation_id, self._prepare_tool_surface(ns_tools))
+            turn = await self._create_turn(
+                invocation_id, await self._prepare_tool_surface(tool_context)
+            )
         elif turn.awaiting_approval:
             return _result(approvals.STILL_WAITING)
-        return await self._run_and_report(
-            turn, code, tool_context, asking=await _asking_tools(turn, code, tool_context)
+        asking = await _asking_tools(turn, code, tool_context)
+        run = RunFrame(
+            code=code,
+            seed=secrets.token_hex(16) if turn.prepared.can_ask else None,
+            now=time.time(),
         )
+        return await self._run_and_report(turn, run, tool_context, asking=asking)
 
     async def _run_and_report(
         self,
         turn: "_TurnSession",
-        code: str,
+        run: RunFrame,
         tool_context: ToolContext,
         *,
         asking: Sequence[str] = (),
-        answers: Answers | None = None,
-        answered: Sequence[LoggedCall] = (),
+        approved: Answers | None = None,
     ) -> dict[str, Any]:
         """Run one block on ``turn`` and build the model's result from its output.
 
         A block that uses ``asking``, the tools that need approval, has all its calls
         held. If it finishes, it asks for approval instead of returning. Once the person
-        has approved, ``answers`` replays it and ``answered`` says what happened to each
-        call.
+        has, it runs again with the calls they ``approved``.
         """
         invocation_context = tool_context._invocation_context
         execution_id = _execution_id(tool_context)
@@ -482,19 +485,19 @@ class ExecuteCodeTool(BaseTool):
                     tool_context.invocation_id,
                     turn,
                     invocation_context,
-                    code,
+                    run,
                     execution_id,
                     hold=bool(asking),
-                    answers=answers,
+                    answers=approved,
                 )
             except (asyncio.TimeoutError, _BlockConnectionLost) as exc:
-                if answered:
-                    return _result(approvals.describe_calls(approvals.OUTPUT_LOST, answered))
+                if approved is not None:
+                    return _result(approvals.describe_calls(approvals.OUTPUT_LOST, approved.calls))
                 if isinstance(exc, _BlockConnectionLost):
                     return _connection_lost_result(exc.state)
                 return _not_stopped_result(self.timeout_seconds)
 
-            block = approvals.LoggedBlock(code=code, calls=dispatcher.calls)
+            block = approvals.LoggedBlock(run=run, calls=dispatcher.calls)
             turn.blocks.append(block)
             if block.waiting and result.exit_code == 0 and not stopped:
                 if not block.needing_approval:
@@ -519,8 +522,10 @@ class ExecuteCodeTool(BaseTool):
                 tools = asking or dict.fromkeys(call.name for call in block.needing_approval)
                 heading = approvals.NOT_ASKED.format(tools=", ".join(tools))
                 stderr = f"{stderr}\n{approvals.describe_calls(heading, block.calls)}"
-            elif answered and (stderr or not all(call.result.ok for call in answered)):
-                outcomes = approvals.describe_calls(approvals.ANSWERED, answered)
+            elif approved is not None and (
+                stderr or any(call.result.pending or not call.result.ok for call in approved.calls)
+            ):
+                outcomes = approvals.describe_calls(approvals.ANSWERED, approved.calls)
                 stderr = f"{stderr}\n{outcomes}".lstrip("\n")
             stdout_res, stderr_res = await asyncio.gather(
                 truncate(
@@ -569,18 +574,13 @@ class ExecuteCodeTool(BaseTool):
     async def _run_held(
         self, blocks: list[approvals.LoggedBlock], tool_context: ToolContext
     ) -> dict[str, Any]:
-        """Run the last block's held calls, then replay it with their results.
-
-        The earlier blocks are replayed first, so a sandbox that fails can't lose what the
-        calls did.
-        """
+        """Run the last block for real, after replaying the ones before it."""
         *earlier, block = blocks
         turn = await self._rebuild_turn(earlier, tool_context)
         if turn is None:
             return _result(approvals.NOT_REBUILT)
-        calls = await self._run_calls(turn.prepared, tool_context, block.calls)
         return await self._run_and_report(
-            turn, block.code, tool_context, answers=Answers(calls), answered=calls
+            turn, block.run, tool_context, approved=Answers(block.calls, approved=True)
         )
 
     async def _rebuild_turn(
@@ -596,8 +596,9 @@ class ExecuteCodeTool(BaseTool):
             stale = self._turns.pop(invocation_id, None)
         if stale is not None:
             await stale.aclose()
-        ns_tools = await self._get_or_resolve_tools(tool_context)
-        turn = await self._create_turn(invocation_id, self._prepare_tool_surface(ns_tools))
+        turn = await self._create_turn(
+            invocation_id, await self._prepare_tool_surface(tool_context)
+        )
         for block in blocks:
             turn.mark_in_use()
             try:
@@ -605,7 +606,7 @@ class ExecuteCodeTool(BaseTool):
                     invocation_id,
                     turn,
                     tool_context._invocation_context,
-                    block.code,
+                    block.run,
                     _execution_id(tool_context),
                     hold=False,
                     answers=Answers(block.calls),
@@ -614,39 +615,10 @@ class ExecuteCodeTool(BaseTool):
                 return None
             finally:
                 turn.mark_idle()
-            turn.blocks.append(approvals.LoggedBlock(code=block.code, calls=dispatcher.calls))
+            turn.blocks.append(approvals.LoggedBlock(run=block.run, calls=dispatcher.calls))
         # Files the blocks wrote were already saved when they first ran.
         turn.workspace.collect_outputs()
         return turn
-
-    async def _run_calls(
-        self,
-        prepared: "_PreparedToolSurface",
-        tool_context: ToolContext,
-        calls: list[LoggedCall],
-    ) -> list[LoggedCall]:
-        """Run a block's held calls in order, stopping at the first one that fails."""
-        invocation_context = tool_context._invocation_context
-        dispatcher = Dispatcher(
-            invocation_context=invocation_context,
-            registry=prepared.registry,
-            execution_id=_execution_id(tool_context),
-            per_tool_timeout_seconds=self._per_tool_timeout_seconds,
-            on_tool_call=self._on_tool_call,
-        )
-        answered: list[LoggedCall] = []
-        failed = False
-        for call in calls:
-            if not call.result.pending:
-                answered.append(call)
-            elif failed:
-                answered.append(dataclasses.replace(call, result=approvals.NOT_RUN))
-            else:
-                result = await dispatcher.dispatch(call.name, call.args, confirmed=True)
-                failed = not result.ok
-                answered.append(dispatcher.calls[-1])
-        await self._fire_artifacts_saved(invocation_context, dispatcher.artifact_delta)
-        return answered
 
     async def release_invocation(self, invocation_id: str) -> None:
         """Release the turn's sandbox container as soon as the turn ends.
@@ -714,13 +686,13 @@ class ExecuteCodeTool(BaseTool):
         self._resolved_tools.set(invocation_context, (tool_context.invocation_id, ns_tools))
         return ns_tools
 
-    def _prepare_tool_surface(
-        self, ns_tools: list[namespacing.NamespacedTool]
-    ) -> "_PreparedToolSurface":
+    async def _prepare_tool_surface(self, tool_context: ToolContext) -> "_PreparedToolSurface":
+        ns_tools = await self._get_or_resolve_tools(tool_context)
         registry = namespacing.Registry(ns_tools)
         tree_files = stubs.render_tree(ns_tools)
         tools_map = {f.path: f.source for f in tree_files}
-        return _PreparedToolSurface(registry=registry, tools_map=tools_map)
+        can_ask = any([await _may_need_approval(_unwrapped(nt), tool_context) for nt in ns_tools])
+        return _PreparedToolSurface(registry=registry, tools_map=tools_map, can_ask=can_ask)
 
     def _apply_tool_result_wrapping(
         self, resolved: list[normaliser.ResolvedTool]
@@ -745,7 +717,7 @@ class ExecuteCodeTool(BaseTool):
         self,
         turn: "_TurnSession",
         invocation_context: InvocationContext,
-        code: str,
+        run: RunFrame,
         execution_id: str,
         *,
         hold: bool,
@@ -773,7 +745,7 @@ class ExecuteCodeTool(BaseTool):
             _run_block(
                 session=turn.session,
                 dispatcher=dispatcher,
-                code=code,
+                run=run,
                 backend_identity=self._backend_identity,
                 stop=stop,
                 timeout_seconds=self.timeout_seconds,
@@ -810,7 +782,7 @@ class ExecuteCodeTool(BaseTool):
         invocation_id: str,
         turn: "_TurnSession",
         invocation_context: InvocationContext,
-        code: str,
+        run: RunFrame,
         execution_id: str,
         *,
         hold: bool,
@@ -828,7 +800,7 @@ class ExecuteCodeTool(BaseTool):
         for attempt in range(_MAX_BLOCK_ATTEMPTS):
             try:
                 result, dispatcher, stopped = await self._run_attempt(
-                    turn, invocation_context, code, execution_id, hold=hold, answers=answers
+                    turn, invocation_context, run, execution_id, hold=hold, answers=answers
                 )
                 return turn, result, dispatcher, stopped
             except asyncio.TimeoutError:
@@ -935,6 +907,8 @@ class ExecuteCodeTool(BaseTool):
 class _PreparedToolSurface:
     registry: namespacing.Registry
     tools_map: dict[str, str]
+    can_ask: bool
+    """Whether any tool can need the person's approval, so a block could run again."""
 
 
 @dataclasses.dataclass
@@ -1023,7 +997,7 @@ def _execution_id(tool_context: ToolContext) -> str:
 
 async def _asking_tools(turn: _TurnSession, code: str, tool_context: ToolContext) -> list[str]:
     """Return the tools ``code`` uses that need the person's approval now."""
-    earlier = [block.code for block in turn.blocks]
+    earlier = [block.run.code for block in turn.blocks]
     return [
         tool.dotted_path
         for tool in usage.used_tools(code, earlier, turn.prepared.registry)
@@ -1119,7 +1093,7 @@ async def _run_block(
     *,
     session: SandboxSession,
     dispatcher: Dispatcher,
-    code: str,
+    run: RunFrame,
     backend_identity: str,
     stop: asyncio.Event,
     timeout_seconds: int | None,
@@ -1150,7 +1124,7 @@ async def _run_block(
             )
         )
         try:
-            await session.send(RunFrame(code=code))
+            await session.send(run)
             code_sent = True
             done = await host_loop
         finally:

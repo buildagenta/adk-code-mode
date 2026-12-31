@@ -591,12 +591,10 @@ async def test_get_or_resolve_tools_re_resolves_dynamic_toolsets_per_invocation(
     tool = ExecuteCodeTool(tools=[_DynamicToolset()], backend=FakeRuntime())
 
     ctx.invocation_id = "test-inv-alpha"
-    first_ns = await tool._get_or_resolve_tools(_tool_context(ctx))
-    first = tool._prepare_tool_surface(first_ns)
+    first = await tool._prepare_tool_surface(_tool_context(ctx))
     session.state["which"] = "beta"
     ctx.invocation_id = "test-inv-beta"
-    second_ns = await tool._get_or_resolve_tools(_tool_context(ctx))
-    second = tool._prepare_tool_surface(second_ns)
+    second = await tool._prepare_tool_surface(_tool_context(ctx))
 
     assert "dynamic/alpha.py" in first.tools_map
     assert "dynamic/beta.py" in second.tools_map

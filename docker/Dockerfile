@@ -13,6 +13,9 @@ RUN useradd -m -d /home/sandbox sandbox \
     && chown sandbox:sandbox /workspace /tools
 USER sandbox
 
+# Sets keep the same order in every sandbox, so a block that runs again makes the same calls.
+ENV PYTHONHASHSEED=0
+
 EXPOSE 8080
 WORKDIR /workspace
 ENTRYPOINT ["python", "-m", "adk_code_mode_sandbox"]

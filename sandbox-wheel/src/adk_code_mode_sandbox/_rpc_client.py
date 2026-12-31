@@ -85,9 +85,7 @@ class RpcClient:
             raise self._closed_error or ProtocolError("control pipe closed by host")
 
     def call(self, name: str, args: dict[str, Any], timeout: float | None = None) -> Any:
-        label = find(args, self._placeholders)
-        if label is not None:
-            raise PlaceholderError(rule_message(label))
+        self._refuse(args)
         call_id = uuid.uuid4().hex
         self.send(ToolCallFrame(id=call_id, name=name, args=args, timeout=timeout))
         with self._state_changed:
@@ -106,6 +104,17 @@ class RpcClient:
             if err.type == "HTTPStatusError" and err.status_code is not None:
                 raise HTTPStatusError(err.message, err.status_code, err.body)
             raise ToolError(err.type, err.message, err.trace)
+
+    def refuse_placeholder(self, value: Any) -> Any:
+        """Return ``value``, unless it's a placeholder or was printed from one."""
+        if isinstance(value, (Placeholder, str)):
+            self._refuse(value)
+        return value
+
+    def _refuse(self, value: Any) -> None:
+        label = find(value, self._placeholders)
+        if label is not None:
+            raise PlaceholderError(rule_message(label))
 
     def _placeholder(self, name: str) -> Placeholder:
         label = f"<result of {name} #{len(self._placeholders) + 1}>"

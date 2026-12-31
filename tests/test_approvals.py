@@ -9,6 +9,8 @@ block's first pass asks once, the run pauses, and the answer resumes it.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -281,6 +283,169 @@ async def test_a_result_used_in_a_condition_stops_the_block() -> None:
     assert "<result of create_issue #1> isn't available" in _last_result(events)["stderr"]
 
 
+@pytest.mark.parametrize(
+    "check",
+    [
+        "found is None",
+        "isinstance(found, list)",
+        "type(found) is list",
+        "callable(found)",
+        "hasattr(found, 'append')",
+        "str(found) == '[]'",
+        "'A' in f'{found}'",
+        "is_list(found)",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_check_on_a_result_stops_the_block_before_asking(check: str) -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "def is_list(value):\n    return isinstance(value, list)\n",
+        "from tools import create_issue, list_issues\n"
+        "found = list_issues()\n"
+        f"create_issue(title='yes' if {check} else 'no')\n",
+    )
+
+    events = await chat.start()
+    assert _confirmation_requests(events) == []
+    assert "isn't available" in _last_result(events)["stderr"]
+    assert issues.created == []
+
+
+@pytest.mark.asyncio
+async def test_matching_on_a_result_stops_the_block_before_asking() -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "from tools import create_issue, list_issues\n"
+        "match list_issues():\n"
+        "    case []:\n"
+        "        create_issue(title='yes')\n"
+        "    case _:\n"
+        "        create_issue(title='no')\n",
+    )
+
+    events = await chat.start()
+    assert _confirmation_requests(events) == []
+    assert issues.created == []
+
+
+@pytest.mark.asyncio
+async def test_a_call_the_person_didnt_see_never_runs() -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "from tools import create_issue, list_issues\n"
+        "create_issue(title='A')\n"
+        "text = f'{list_issues()}'\n"
+        "create_issue(title='has issues' if text.startswith('[') else 'none')\n"
+        "create_issue(title='B')\n",
+    )
+
+    waiting = await chat.start()
+    assert [write["args"]["title"] for write in _listed(waiting)] == ["A", "none", "B"]
+    events = await chat.answer(waiting, confirmed=True)
+    assert issues.created == ["A"]
+    stderr = _last_result(events)["stderr"]
+    assert "ReplayMismatch" in stderr
+    assert 'create_issue(title="A"): ran' in stderr
+    assert 'create_issue(title="none"): didn\'t run' in stderr
+    assert 'create_issue(title="B"): didn\'t run' in stderr
+
+
+@pytest.mark.asyncio
+async def test_approved_calls_stop_at_the_blocks_time_limit() -> None:
+    created: list[str] = []
+
+    async def create_issue(title: str) -> None:
+        """Create an issue."""
+        created.append(title)
+        await asyncio.sleep(0.6)
+
+    class _SlowIssues(_Issues):
+        def tools(self) -> list[FunctionTool]:
+            return [FunctionTool(create_issue, require_confirmation=True)]
+
+    chat = _Chat(
+        _SlowIssues(),
+        "from tools import create_issue\nfor title in 'ABCD':\n    create_issue(title=title)\n",
+        timeout_seconds=1,
+    )
+
+    waiting = await chat.start()
+    started = time.monotonic()
+    events = await chat.answer(waiting, confirmed=True)
+    assert time.monotonic() - started < 2
+    assert created == ["A", "B"]
+    stderr = _last_result(events)["stderr"]
+    assert "ran for longer than 1s" in stderr
+    assert 'create_issue(title="A"): ran' in stderr
+    assert 'create_issue(title="B"): Stopped' in stderr
+    assert 'create_issue(title="C"): didn\'t run' in stderr
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "uuid.uuid4()",
+        "uuid.uuid1()",
+        "random.random()",
+        "random.SystemRandom().random()",
+        "secrets.token_hex()",
+        "os.urandom(8).hex()",
+        "time.time()",
+        "time.time_ns()",
+        "time.strftime('%X')",
+        "datetime.now()",
+        "datetime.now(timezone.utc)",
+        "date.today()",
+    ],
+)
+@pytest.mark.asyncio
+async def test_random_values_and_times_are_the_same_once_approved(value: str) -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "import os, random, secrets, time, uuid\n"
+        "from datetime import date, datetime, timezone\n"
+        f"earlier = str({value})\n",
+        "from tools import create_issue\n"
+        "create_issue(title=earlier)\n"
+        f"create_issue(title=str({value}))\n"
+        "print('finished')\n",
+    )
+
+    waiting = await chat.start()
+    titles = [write["args"]["title"] for write in _listed(waiting)]
+    await asyncio.sleep(0.01)
+    events = await chat.answer(waiting, confirmed=True)
+    assert issues.created == titles
+    assert _last_result(events) == {"stdout": "finished\n", "stderr": "", "output_files": []}
+
+
+@pytest.mark.asyncio
+async def test_code_can_wait_for_a_time_and_gets_new_values_in_each_block() -> None:
+    issues = _Issues()
+    values = "print(random.random(), uuid.uuid4(), time.time())\n"
+    chat = _Chat(
+        issues,
+        "import random, time, uuid\n"
+        "until = time.time() + 0.2\n"
+        "while time.time() < until:\n"
+        "    time.sleep(0.05)\n" + values,
+        values,
+    )
+
+    events = await chat.start()
+    first, second = [
+        response.response["stdout"].split()
+        for event in events
+        for response in event.get_function_responses()
+    ]
+    assert all(a != b for a, b in zip(first, second, strict=True))
+
+
 @pytest.mark.asyncio
 async def test_calls_stop_at_the_first_failure() -> None:
     issues = _Issues(failing_title="A")
@@ -494,7 +659,7 @@ async def test_a_sandbox_that_fails_after_the_calls_says_they_ran(tmp_path: Path
     events = await chat.answer(await chat.start(), confirmed=True)
     assert issues.created == ["A"]
     stderr = _last_result(events)["stderr"]
-    assert "Don't run the code again" in stderr
+    assert "Don't repeat the calls that ran" in stderr
     assert stderr.endswith('- create_issue(title="A"): ran')
 
 

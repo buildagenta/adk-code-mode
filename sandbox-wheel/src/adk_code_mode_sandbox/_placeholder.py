@@ -8,10 +8,14 @@ with a ``Placeholder``. Code can print one, or take a key or attribute of one to
 but passing one to a call or using one in a condition or loop raises
 ``PlaceholderError``. The block then fails, so a block only asks for approval when none
 of its calls or branches depends on another call's result.
+
+Python doesn't ask an object about some checks, like ``is None``, ``type`` and ``match``,
+and a placeholder's text is a plain string. ``guard`` makes the code ask first.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 from typing import Any
 
@@ -93,6 +97,43 @@ def find(value: Any, labels: set[str]) -> str | None:
     return next((label for item in items if (label := find(item, labels)) is not None), None)
 
 
+# The name guarded code calls to refuse a placeholder
+GUARD_NAME = "__refuse_placeholder__"
+_GUARDED_FUNCTIONS = {"callable", "hasattr", "isinstance", "type"}
+
+
+class _Guard(ast.NodeTransformer):
+    """Passes every value the code checks through ``GUARD_NAME``."""
+
+    def _guarded(self, value: ast.expr) -> ast.expr:
+        if isinstance(value, ast.Constant | ast.Starred):
+            return value
+        name = ast.Name(id=GUARD_NAME, ctx=ast.Load())
+        return ast.copy_location(ast.Call(func=name, args=[value], keywords=[]), value)
+
+    def visit_Compare(self, node: ast.Compare) -> ast.Compare:
+        self.generic_visit(node)
+        node.left = self._guarded(node.left)
+        node.comparators = [self._guarded(value) for value in node.comparators]
+        return node
+
+    def visit_Match(self, node: ast.Match) -> ast.Match:
+        self.generic_visit(node)
+        node.subject = self._guarded(node.subject)
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.Call:
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and node.func.id in _GUARDED_FUNCTIONS:
+            node.args = [self._guarded(arg) for arg in node.args]
+        return node
+
+
+def guard(tree: ast.Module) -> ast.Module:
+    """Make code refuse a placeholder in the checks Python doesn't ask it about."""
+    return ast.fix_missing_locations(_Guard().visit(tree))
+
+
 _default = json.JSONEncoder.default
 
 
@@ -106,4 +147,4 @@ def _encode_placeholder(self: json.JSONEncoder, o: Any) -> Any:
 json.JSONEncoder.default = _encode_placeholder  # type: ignore[method-assign]
 
 
-__all__ = ["Placeholder", "PlaceholderError", "find", "rule_message"]
+__all__ = ["GUARD_NAME", "Placeholder", "PlaceholderError", "find", "guard", "rule_message"]

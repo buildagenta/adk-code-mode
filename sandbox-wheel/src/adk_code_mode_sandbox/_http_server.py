@@ -55,8 +55,6 @@ from adk_code_mode_sandbox._entry import (
 from adk_code_mode_sandbox._rpc_client import RpcClient
 from adk_code_mode_sandbox import _rpc_client
 from adk_code_mode_sandbox.protocol import (
-    DoneFrame,
-    OutputFrame,
     ProtocolError,
     RunFrame,
     ShutdownFrame,
@@ -258,9 +256,7 @@ async def _run_one_block(
     _rpc_client.install(client)
     pump_task = asyncio.create_task(_pump_ws_to_reader(ws, bridge_reader))
     try:
-        stdout_text, stderr_text, exit_code, background_work = await loop.run_in_executor(
-            None, run_block, run_frame.code, globs
-        )
+        done, output = await loop.run_in_executor(None, run_block, run_frame, globs)
     finally:
         pump_task.cancel()
         try:
@@ -269,14 +265,8 @@ async def _run_one_block(
             pass
 
     # d-f. DoneFrame, OutputFrame, then the updated workspace tar (binary).
-    await ws.send(
-        encode(DoneFrame(exit_code=exit_code, background_work=background_work)).decode("utf-8")
-    )
-    await ws.send(
-        encode(OutputFrame(stdout=stdout_text, stderr=stderr_text, exit_code=exit_code)).decode(
-            "utf-8"
-        )
-    )
+    await ws.send(encode(done).decode("utf-8"))
+    await ws.send(encode(output).decode("utf-8"))
     await ws.send(_create_tar(workspace_dir))
     return True
 

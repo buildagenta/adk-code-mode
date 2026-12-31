@@ -22,7 +22,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 
 
 FrameKind = Literal[
@@ -58,9 +58,15 @@ class ReadyFrame:
 
 @dataclass(frozen=True)
 class RunFrame:
-    """Host → sandbox. Instructs the sandbox to execute the given code."""
+    """Host → sandbox. Instructs the sandbox to execute the given code.
+
+    ``seed`` is set when the code may meet a placeholder or run again. It gets the same
+    random values each time, and ``times`` is what the clock read in an earlier run.
+    """
 
     code: str = ""
+    seed: str | None = None
+    times: list[int] = field(default_factory=list)
     kind: Literal["run"] = "run"
 
 
@@ -88,12 +94,17 @@ class ToolErrorPayload:
 
 @dataclass(frozen=True)
 class ToolResultFrame:
-    """Host → sandbox. Result for a previously issued ``tool_call``."""
+    """Host → sandbox. Result for a previously issued ``tool_call``.
+
+    ``pending`` answers a call held until the person approves its block: the sandbox
+    hands the code a placeholder in place of ``value``.
+    """
 
     id: str = ""
     ok: bool = True
     value: Any = None
     error: ToolErrorPayload | None = None
+    pending: bool = False
     kind: Literal["tool_result"] = "tool_result"
 
 
@@ -121,11 +132,13 @@ class OutputFrame:
 
     Sent once per block, right after that block's ``DoneFrame``. Under the
     turn-scoped protocol (v2) a single connection produces one ``OutputFrame``
-    per ``RunFrame`` it handles."""
+    per ``RunFrame`` it handles. ``times`` is what the clock read, in nanoseconds,
+    when the ``RunFrame`` has a ``seed``."""
 
     stdout: str = ""
     stderr: str = ""
     exit_code: int = 0
+    times: list[int] = field(default_factory=list)
     kind: Literal["output"] = "output"
 
 

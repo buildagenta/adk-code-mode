@@ -69,6 +69,11 @@ class ToolResultArtifactTool(BaseTool):
         self._inject_name = _ARTIFACT_NAME_PARAM not in existing
         self._inject_description = _ARTIFACT_DESCRIPTION_PARAM not in existing
 
+    @property
+    def wrapped(self) -> BaseTool:
+        """The tool whose results this saves. Tool callbacks are passed this wrapper."""
+        return self._wrapped
+
     def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
         base = self._wrapped._get_declaration()
         if base is None:

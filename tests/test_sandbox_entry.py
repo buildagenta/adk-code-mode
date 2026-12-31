@@ -1,18 +1,23 @@
 # SPDX-FileCopyrightText: 2025-present Agenta <hello@buildagenta.com>
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for sandbox environment reporting."""
+"""Tests for the sandbox's environment report and clock."""
 
 from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from adk_code_mode_sandbox import _entry  # type: ignore[import-not-found]
+from adk_code_mode_sandbox import (  # type: ignore[import-not-found]
+    _entry,
+    _repeatable,
+)
 
 
 @dataclass(frozen=True)
@@ -78,3 +83,22 @@ def test_linux_child_detection_reads_each_threads_children(tmp_path: Path) -> No
     (first / "children").unlink()
     (second / "children").unlink()
     assert _entry._has_linux_child_processes(str(tmp_path))
+
+
+def test_the_clock_reads_an_earlier_runs_times_and_then_the_real_one() -> None:
+    times = [1_000_000_000, 2_000_000_000]
+    before = time.time_ns()
+    with _repeatable.repeatable("seed", times):
+        assert time.time() == 1
+        assert datetime.now(timezone.utc) == datetime.fromtimestamp(2, timezone.utc)
+        now = time.time_ns()
+    assert before <= now <= time.time_ns()
+    assert times == [1_000_000_000, 2_000_000_000, now]
+
+
+def test_a_block_keeps_a_limited_number_of_times() -> None:
+    times: list[int] = []
+    with _repeatable.repeatable("seed", times):
+        for _ in range(_repeatable.MAX_TIMES + 1):
+            time.time()
+    assert len(times) == _repeatable.MAX_TIMES

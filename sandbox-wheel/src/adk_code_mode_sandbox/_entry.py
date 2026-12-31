@@ -23,6 +23,8 @@ its stdout/stderr captured and shipped back in a per-block ``OutputFrame``; any
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import importlib.metadata
 import io
 import os
@@ -35,6 +37,8 @@ import traceback
 from typing import Any
 
 from adk_code_mode_sandbox import _interrupt, _rpc_client
+from adk_code_mode_sandbox._placeholder import GUARD_NAME, guard
+from adk_code_mode_sandbox._repeatable import repeatable
 from adk_code_mode_sandbox._rpc_client import RpcClient
 from adk_code_mode_sandbox.protocol import (
     DoneFrame,
@@ -46,8 +50,10 @@ from adk_code_mode_sandbox.protocol import (
 
 # Distributions that ship with the sandbox itself rather than being installed by
 # whoever built the image. Reporting them would tell the model it has tools it
-# was never meant to use (`websockets` is this wheel's only dependency).
-_PACKAGE_DENYLIST = frozenset({"adk-code-mode-sandbox", "websockets", "pip", "setuptools", "wheel"})
+# was never meant to use (`websockets` and `time-machine` are this wheel's dependencies).
+_PACKAGE_DENYLIST = frozenset(
+    {"adk-code-mode-sandbox", "websockets", "time-machine", "pip", "setuptools", "wheel"}
+)
 
 CONTROL_FD_ENV = "ADK_CODE_MODE_CONTROL_FD"
 CONTROL_SOCKET_ENV = "ADK_CODE_MODE_CONTROL_SOCKET"
@@ -174,19 +180,24 @@ def _make_globals() -> dict[str, Any]:
     }
 
 
-def _exec_into(code: str, globs: dict[str, Any]) -> int:
+def _exec_into(run: RunFrame, globs: dict[str, Any]) -> int:
     """Execute user code into ``globs``. Returns the exit code (0 ok, 1 on exception).
 
     ``globs`` is the persistent per-connection globals dict, so names bound by
     one code block are visible to later blocks in the same turn.
     """
     try:
-        compiled = compile(code, "<code-mode>", "exec")
+        tree = compile(run.code, "<code-mode>", "exec", ast.PyCF_ONLY_AST)
+        if run.seed is not None:
+            globs[GUARD_NAME] = _rpc_client.get().refuse_placeholder
+            tree = guard(tree)
+        compiled = compile(tree, "<code-mode>", "exec")
     except SyntaxError:
         traceback.print_exc()
         return 1
+    fixed = contextlib.nullcontext() if run.seed is None else repeatable(run.seed, run.times)
     try:
-        with _interrupt.running():
+        with fixed, _interrupt.running():
             exec(compiled, globs)
     except SystemExit as exc:
         code_val = exc.code
@@ -249,12 +260,12 @@ def _has_background_work() -> bool:
     return any(thread not in trusted for thread in threading.enumerate()) or _has_child_processes()
 
 
-def run_block(code: str, globs: dict[str, Any]) -> tuple[str, str, int, bool]:
+def run_block(run: RunFrame, globs: dict[str, Any]) -> tuple[DoneFrame, OutputFrame]:
     """Run one code block with its stdout/stderr captured.
 
     Redirects ``sys.stdout`` / ``sys.stderr`` to in-memory buffers for the
     duration of the block so the captured text can be shipped back in an
-    ``OutputFrame`` (both the TCP and HTTP transports emit one per block).
+    ``OutputFrame`` (both the TCP and HTTP transports send the two frames it returns).
     """
     old_stdout, old_stderr = sys.stdout, sys.stderr
     capture_out = io.StringIO()
@@ -262,11 +273,18 @@ def run_block(code: str, globs: dict[str, Any]) -> tuple[str, str, int, bool]:
     sys.stdout = capture_out
     sys.stderr = capture_err
     try:
-        exit_code = _exec_into(code, globs)
+        exit_code = _exec_into(run, globs)
     finally:
         sys.stdout = old_stdout
         sys.stderr = old_stderr
-    return capture_out.getvalue(), capture_err.getvalue(), exit_code, _has_background_work()
+    done = DoneFrame(exit_code=exit_code, background_work=_has_background_work())
+    output = OutputFrame(
+        stdout=capture_out.getvalue(),
+        stderr=capture_err.getvalue(),
+        exit_code=exit_code,
+        times=run.times,
+    )
+    return done, output
 
 
 def main() -> int:
@@ -296,9 +314,9 @@ def main() -> int:
         if isinstance(frame, ShutdownFrame):
             return 0
         if isinstance(frame, RunFrame):
-            stdout_text, stderr_text, exit_code, background_work = run_block(frame.code, globs)
-            client.send(DoneFrame(exit_code=exit_code, background_work=background_work))
-            client.send(OutputFrame(stdout=stdout_text, stderr=stderr_text, exit_code=exit_code))
+            done, output = run_block(frame, globs)
+            client.send(done)
+            client.send(output)
             continue
         # Any other frame kind is a host protocol error; keep going but log.
         print(

@@ -12,8 +12,10 @@ Call sequence matches ADK's own flow:
 
 1. ``plugin_manager.run_before_tool_callback``
 2. ``agent.canonical_before_tool_callbacks`` (first non-``None`` wins)
-3. ``tool.check_require_confirmation``: code mode can't pause for one, so a call
-   that needs confirmation is rejected.
+3. ``tool.check_require_confirmation``: a call that needs confirmation is held,
+   unless the person already approved it, and the code gets a placeholder (see
+   ``adk_code_mode.approvals``). So is every call after it, and with ``hold`` every
+   call in the block.
 4. ``tool.run_async(args=..., tool_context=...)``
 5. On exception in step 3 or 4: ``plugin_manager.run_on_tool_error_callback`` →
    ``agent.canonical_on_tool_error_callbacks``. If no replacement, re-raise.
@@ -21,7 +23,8 @@ Call sequence matches ADK's own flow:
 6. ``plugin_manager.run_after_tool_callback``
 7. ``agent.canonical_after_tool_callbacks`` (first non-``None`` replaces result)
 
-Once a call has its result, an ``on_tool_call`` hook hears how it went.
+Once a call has its result, an ``on_tool_call`` hook hears how it went. Every
+call is also logged, so the block can be replayed with the same answers.
 """
 
 from __future__ import annotations
@@ -30,18 +33,21 @@ import asyncio
 import copy
 import functools
 import inspect
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events.event_actions import EventActions
 from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types as genai_types
 
+from adk_code_mode._json import json_safe
 from adk_code_mode.tool_failures import HTTPStatusError, McpToolError, raise_for_failed_result
 from adk_code_mode.tool_result_artifacts import ToolResultArtifactTool
 from adk_code_mode.tools.namespacing import Registry
@@ -70,6 +76,61 @@ class DispatchResult:
     error_type: str | None = None
     error_message: str | None = None
     status_code: int | None = None
+    pending: bool = False
+    """Held until the person answers: the code gets a placeholder for its result."""
+    needs_approval: bool = False
+    """The person must approve this pending call, rather than another in its block."""
+
+
+@dataclass(frozen=True)
+class LoggedCall:
+    """One call a block made and how it was answered, kept so the block can be replayed."""
+
+    name: str
+    args: dict[str, Any]
+    result: DispatchResult
+
+
+# The answer for a call after one that stopped its approved block
+_NOT_RUN = DispatchResult(
+    ok=False,
+    error_type="NotRun",
+    error_message="This call didn't run because an earlier one in the block failed.",
+)
+
+# What happened to an approved call that never finished
+_STOPPED = DispatchResult(
+    ok=False,
+    error_type="Stopped",
+    error_message="This call was stopped partway, so check whether it took effect.",
+)
+
+
+class Answers:
+    """Answers a replayed block's calls from the log of its first run.
+
+    With ``approved``, the calls that waited for the person run when the code makes them,
+    until one fails or isn't in the log.
+    """
+
+    def __init__(self, calls: list[LoggedCall], *, approved: bool = False) -> None:
+        self.calls = list(calls)
+        self.approved = approved
+        self.stopped = False
+        self._unused = list(range(len(calls)))
+
+    def take(self, name: str, args: dict[str, Any]) -> int | None:
+        """Return the index of the next logged call like this one, or ``None``."""
+        key = _call_key(name, args)
+        for index in self._unused:
+            if _call_key(self.calls[index].name, self.calls[index].args) == key:
+                self._unused.remove(index)
+                return index
+        return None
+
+
+def _call_key(name: str, args: dict[str, Any]) -> str:
+    return json.dumps([name, json_safe(args)], sort_keys=True, default=str)
 
 
 @dataclass(frozen=True)
@@ -102,6 +163,14 @@ class UnsupportedToolActionError(RuntimeError):
     """Raised when a tool requests ADK actions code mode cannot surface."""
 
 
+class _CallHeld(Exception):
+    """Raised when a call, or another in its block, needs the person's confirmation first."""
+
+    def __init__(self, *, needs_approval: bool) -> None:
+        super().__init__()
+        self.needs_approval = needs_approval
+
+
 class Dispatcher:
     """Dispatches host-side tool calls on behalf of the sandbox."""
 
@@ -113,6 +182,8 @@ class Dispatcher:
         execution_id: str,
         per_tool_timeout_seconds: float | None = None,
         on_tool_call: ToolCallCallback | None = None,
+        hold: bool = False,
+        answers: Answers | None = None,
     ) -> None:
         self._ctx = invocation_context
         self._registry = registry
@@ -120,8 +191,11 @@ class Dispatcher:
         self._counter = 0
         self._per_tool_timeout = per_tool_timeout_seconds
         self._on_tool_call = on_tool_call
+        self._hold = hold
         self._merge_lock = asyncio.Lock()
         self._artifact_delta: dict[str, int] = {}
+        self._answers = answers
+        self.calls: list[LoggedCall] = []
 
     @property
     def artifact_delta(self) -> dict[str, int]:
@@ -158,12 +232,55 @@ class Dispatcher:
         )
 
     async def dispatch(
-        self, name: str, args: dict[str, Any], timeout: float | None = None
+        self,
+        name: str,
+        args: dict[str, Any],
+        timeout: float | None = None,
+        *,
+        confirmed: bool = False,
     ) -> DispatchResult:
         """Resolve and run one tool call, then report it to ``on_tool_call``. Never raises.
 
-        A call cancelled along with its block isn't reported.
+        With ``answers``, the call is answered from the log, or runs if the person approved
+        it. One that needs approval is held unless ``confirmed``. An answered or held call
+        isn't reported, nor is one cancelled along with its block.
         """
+        if self._answers is not None:
+            result = await self._answer(self._answers, name, args, timeout)
+        else:
+            result = await self._call(name, args, timeout, confirmed)
+        logged = replace(result, response=json_safe(result.response))
+        self.calls.append(LoggedCall(name=name, args=args, result=logged))
+        return result
+
+    async def _answer(
+        self, answers: Answers, name: str, args: dict[str, Any], timeout: float | None
+    ) -> DispatchResult:
+        index = answers.take(name, args)
+        if index is None:
+            answers.stopped = True
+            return DispatchResult(
+                ok=False,
+                error_type="ReplayMismatch",
+                error_message=(
+                    f"`{name}` wasn't called with these arguments when this code first ran, "
+                    "so it didn't run."
+                ),
+            )
+        logged = answers.calls[index]
+        if not (answers.approved and logged.result.pending):
+            return logged.result
+        if answers.stopped:
+            return _NOT_RUN
+        answers.calls[index] = replace(logged, result=_STOPPED)
+        result = await self._call(name, args, timeout, confirmed=True)
+        answers.calls[index] = replace(logged, result=result)
+        answers.stopped = answers.stopped or not result.ok
+        return result
+
+    async def _call(
+        self, name: str, args: dict[str, Any], timeout: float | None, confirmed: bool
+    ) -> DispatchResult:
         started = time.monotonic()
         try:
             nt = self._registry.resolve_call(name)
@@ -171,9 +288,10 @@ class Dispatcher:
             result = DispatchResult(ok=False, error_type="ToolNotFound", error_message=str(exc))
             path = name
         else:
-            result = await self._run(nt.resolved.tool, args, timeout)
+            result = await self._run(nt.resolved.tool, args, timeout, confirmed)
             path = nt.dotted_path
-        await self._report(path, args, result, time.monotonic() - started)
+        if not result.pending:
+            await self._report(path, args, result, time.monotonic() - started)
         return result
 
     async def _report(
@@ -198,7 +316,7 @@ class Dispatcher:
             logger.exception("on_tool_call hook raised; ignoring")
 
     async def _run(
-        self, tool: BaseTool, args: dict[str, Any], timeout: float | None
+        self, tool: BaseTool, args: dict[str, Any], timeout: float | None, confirmed: bool
     ) -> DispatchResult:
         call_args = copy.deepcopy(args)
         # Clamp, don't override: the per-call wire timeout is attacker-controllable
@@ -211,7 +329,7 @@ class Dispatcher:
         else:
             effective_timeout = min(timeout, self._per_tool_timeout)
         try:
-            call = self._run_and_merge(tool, call_args)
+            call = self._run_and_merge(tool, call_args, confirmed)
             if effective_timeout is not None:
                 result = await asyncio.wait_for(call, timeout=effective_timeout)
             else:
@@ -225,6 +343,8 @@ class Dispatcher:
             )
         except asyncio.CancelledError:
             raise
+        except _CallHeld as held:
+            return DispatchResult(ok=True, pending=True, needs_approval=held.needs_approval)
         except HTTPStatusError as exc:
             return DispatchResult(
                 ok=False,
@@ -247,13 +367,14 @@ class Dispatcher:
                 error_message=str(exc),
             )
 
-    async def _run_and_merge(self, tool: BaseTool, args: dict[str, Any]) -> Any:
+    async def _run_and_merge(self, tool: BaseTool, args: dict[str, Any], confirmed: bool) -> Any:
         # Mirrors ADK's handle_function_calls_async: tools share live session.state
         # for reads, write to per-call state_delta, then deltas deep-merge back in.
         response, tool_context = await self._run_with_callbacks(
             invocation_context=self._ctx,
             tool=tool,
             args=args,
+            confirmed=confirmed,
         )
         async with self._merge_lock:
             _deep_merge_dicts(self._ctx.session.state, tool_context.actions.state_delta)
@@ -266,9 +387,13 @@ class Dispatcher:
         invocation_context: InvocationContext | Any,
         tool: BaseTool,
         args: dict[str, Any],
+        confirmed: bool,
     ) -> tuple[Any, ToolContext]:
         call_id = self._next_call_id()
         tool_context = self._new_tool_context(invocation_context, call_id)
+        if confirmed:
+            # Tools that check for themselves, like `FunctionTool`, run once they see it.
+            tool_context.tool_confirmation = ToolConfirmation(confirmed=True)
         plugin_manager = invocation_context.plugin_manager
         agent = self._agent(invocation_context)
 
@@ -290,15 +415,16 @@ class Dispatcher:
                 # ADK 2 asks the tool itself, so a tool that only overrides
                 # `check_require_confirmation` is held back too. A check that fails
                 # is handled like a tool that fails, as in ADK 2.
-                if await inner.check_require_confirmation(args, tool_context) is True:
-                    raise UnsupportedToolActionError(
-                        f"tool {tool.name!r} requested unsupported ADK actions in code mode: "
-                        "tool confirmations"
+                if not confirmed:
+                    needs_approval = (
+                        await inner.check_require_confirmation(args, tool_context) is True
                     )
+                    if needs_approval or self._holding():
+                        raise _CallHeld(needs_approval=needs_approval)
                 response = await tool.run_async(args=args, tool_context=tool_context)
                 raise_for_failed_result(inner, response)
-            except UnsupportedToolActionError:
-                # A refusal isn't the tool failing, so an error callback can't answer it.
+            except (UnsupportedToolActionError, _CallHeld):
+                # Neither is the tool failing, so an error callback can't answer it.
                 raise
             except asyncio.CancelledError as cancelled:
                 await self._notify_cancelled(
@@ -339,6 +465,9 @@ class Dispatcher:
                 "long-running tools that yield asynchronously are not supported in code mode"
             )
         return response, tool_context
+
+    def _holding(self) -> bool:
+        return self._hold or any(call.result.pending for call in self.calls)
 
     async def _run_on_error(
         self,
@@ -424,4 +553,4 @@ class Dispatcher:
             )
 
 
-__all__ = ["Dispatcher", "DispatchResult", "UnsupportedToolActionError"]
+__all__ = ["Answers", "Dispatcher", "DispatchResult", "LoggedCall", "UnsupportedToolActionError"]

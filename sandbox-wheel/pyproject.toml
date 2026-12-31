@@ -23,6 +23,7 @@ classifiers = [
   "Programming Language :: Python :: Implementation :: CPython",
 ]
 dependencies = [
+    "time-machine>=2.16.0,<4",
     "websockets>=14.0",
 ]
 

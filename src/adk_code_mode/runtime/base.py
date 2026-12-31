@@ -20,7 +20,7 @@ stay backend-agnostic.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import AsyncIterator, Mapping, Protocol, runtime_checkable
 
 from adk_code_mode.runtime.protocol import Frame
@@ -43,6 +43,7 @@ class SandboxResult:
     stderr: str
     exit_code: int
     background_work: bool = False
+    times: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

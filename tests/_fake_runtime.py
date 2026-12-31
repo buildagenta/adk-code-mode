@@ -165,6 +165,7 @@ class _FakeSession(SandboxSession):
             stdout=frame.stdout,
             stderr=frame.stderr,
             exit_code=frame.exit_code,
+            times=frame.times,
         )
 
     async def close(self) -> None:

@@ -425,6 +425,38 @@ async def test_random_values_and_times_are_the_same_once_approved(value: str) ->
 
 
 @pytest.mark.asyncio
+async def test_code_can_time_itself_and_reads_the_same_times_once_approved() -> None:
+    issues = _Issues()
+    chat = _Chat(
+        issues,
+        "import time\n"
+        "start = time.time()\n"
+        "time.sleep(0.2)\n"
+        "print(0.2 <= time.time() - start < 1)\n",
+        "from tools import create_issue\n"
+        "before = time.time()\n"
+        "loops = 0\n"
+        "while time.time() - before < 0.2:\n"
+        "    time.sleep(0.01)\n"
+        "    loops += 1\n"
+        "create_issue(title=f'{loops} loops in {time.time() - before}, {before - start} later')\n"
+        "print('finished')\n",
+    )
+
+    waiting = await chat.start()
+    earlier = [
+        response.response["stdout"]
+        for event in waiting
+        for response in event.get_function_responses()
+    ]
+    assert earlier[0] == "True\n"
+    titles = [write["args"]["title"] for write in _listed(waiting)]
+    events = await chat.answer(waiting, confirmed=True)
+    assert issues.created == titles
+    assert _last_result(events)["stdout"] == "finished\n"
+
+
+@pytest.mark.asyncio
 async def test_code_can_wait_for_a_time_and_gets_new_values_in_each_block() -> None:
     issues = _Issues()
     values = "print(random.random(), uuid.uuid4(), time.time())\n"

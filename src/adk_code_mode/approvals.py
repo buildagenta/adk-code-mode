@@ -22,7 +22,7 @@ before a call the person didn't see. It also stops at the first failure. If they
 it, none of its calls run.
 
 Random values and times would change a call's arguments between runs, so when any of the
-turn's tools can need approval, each block keeps the ones it started with.
+turn's tools can need approval, each block keeps the ones from its first run.
 
 Code can hide a tool from ``used_tools``. The first call that turns out to need approval
 is held then, and so is every call after it, but the ones before it have run.

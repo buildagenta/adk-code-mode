@@ -163,8 +163,10 @@ _DESCRIPTION_APPROVALS = (
     "approves or rejects the whole block: it runs as they approved it, or none of its calls "
     'run. Don\'t base a decision on a result\'s text, e.g. `f"{result}".startswith("[")`: the '
     "code can then make a call the person didn't see, and the block stops there, after the "
-    "calls before it have run. The output lists what ran, so don't run those calls again. In "
-    "any other block, calls run straight away and can use each other's results."
+    "calls before it have run. The output lists what ran, so don't run those calls again. "
+    "Once approved, `time.time()` and `datetime.now()` give the times from before the person "
+    "answered, so time your code with `time.monotonic()`. In any other block, calls run "
+    "straight away and can use each other's results."
 )
 
 
@@ -460,7 +462,6 @@ class ExecuteCodeTool(BaseTool):
         run = RunFrame(
             code=code,
             seed=secrets.token_hex(16) if turn.prepared.can_ask else None,
-            now=time.time(),
         )
         return await self._run_and_report(turn, run, tool_context, asking=asking)
 
@@ -500,7 +501,9 @@ class ExecuteCodeTool(BaseTool):
                     return _connection_lost_result(exc.state)
                 return _not_stopped_result(self.timeout_seconds)
 
-            block = approvals.LoggedBlock(run=run, calls=dispatcher.calls)
+            block = approvals.LoggedBlock(
+                run=dataclasses.replace(run, times=result.times), calls=dispatcher.calls
+            )
             turn.blocks.append(block)
             if block.waiting and result.exit_code == 0 and not stopped:
                 if not block.needing_approval:
@@ -1150,6 +1153,7 @@ async def _run_block(
         stderr=result.stderr,
         exit_code=done.exit_code,
         background_work=done.background_work,
+        times=result.times,
     )
 
 

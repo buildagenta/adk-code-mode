@@ -61,12 +61,12 @@ class RunFrame:
     """Host → sandbox. Instructs the sandbox to execute the given code.
 
     ``seed`` is set when the code may meet a placeholder or run again. It gets the same
-    random values, and the time ``now``, each time.
+    random values each time, and ``times`` is what the clock read in an earlier run.
     """
 
     code: str = ""
     seed: str | None = None
-    now: float = 0.0
+    times: list[int] = field(default_factory=list)
     kind: Literal["run"] = "run"
 
 
@@ -132,11 +132,13 @@ class OutputFrame:
 
     Sent once per block, right after that block's ``DoneFrame``. Under the
     turn-scoped protocol (v2) a single connection produces one ``OutputFrame``
-    per ``RunFrame`` it handles."""
+    per ``RunFrame`` it handles. ``times`` is what the clock read, in nanoseconds,
+    when the ``RunFrame`` has a ``seed``."""
 
     stdout: str = ""
     stderr: str = ""
     exit_code: int = 0
+    times: list[int] = field(default_factory=list)
     kind: Literal["output"] = "output"
 
 

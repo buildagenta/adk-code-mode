@@ -44,7 +44,7 @@ dev = [
     "pytest-cov>=6.0.0",
     "ruff>=0.14.9",
     # A sandbox wheel dependency: the tests run the sandbox in this environment.
-    "time-machine>=2.16.0",
+    "time-machine>=2.16.0,<4",
     "types-docker>=7.0.0",
 ]
 

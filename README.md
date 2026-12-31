@@ -318,7 +318,7 @@ When a call didn't run or failed, or the code did, the result lists each of the 
 
 `check_require_confirmation` is first called without arguments, to decide whether to hold the block. If your check depends on them, return `True` or raise when they're missing. When none of the calls the block made needs approval, they run without asking.
 
-A call that uses a random ID or the time has to match too, so when any tool can need approval, each block gets the same random values and times whenever it runs. Its clock (`time.time`, `datetime.now`) stands still, except for `time.sleep`. Use `time.monotonic` to measure how long something takes.
+A call that uses a random ID or the time has to match too, so when any tool can need approval, each block gets the same random values and times whenever it runs. The clock (`time.time`, `datetime.now`) runs as normal the first time, and the first 10,000 times the block reads are saved with it. When it runs again, it reads those in the same order, then the real clock. So once approved, those times are from before the person answered: use `time.monotonic`, which always runs as normal, to measure how long a call takes. Threads can read random values and times in another order, and a call that uses one then doesn't match.
 
 Code can still hide a tool, e.g. behind `getattr`. That call is held when the code reaches it, and so is every call after it, but the ones before it have run. It can also hide a decision, e.g. `f"{found}".startswith("[")`. If the first pass took another path because of it, the block stops before the first call that wasn't recorded, but the ones before it have run.
 
@@ -360,9 +360,10 @@ then make the calls that need approval in the next. The person approves or rejec
 the whole block: it runs as they approved it, or none of its calls run. Don't base a
 decision on a result's text, e.g. `f"{result}".startswith("[")`: the code can then
 make a call the person didn't see, and the block stops there, after the calls before
-it have run. The output lists what ran, so don't run those calls again. In any other
-block, calls run straight away and can use each other's results. Each call can run
-for up to 60s.
+it have run. The output lists what ran, so don't run those calls again. Once
+approved, `time.time()` and `datetime.now()` give the times from before the person
+answered, so time your code with `time.monotonic()`. In any other block, calls run
+straight away and can use each other's results. Each call can run for up to 60s.
 ~~~
 
 With `append_code_mode_metadata_to_system_instruction` disabled that middle sentence is replaced by the discovery text the pointer tier uses (see [Fitting the budget](#fitting-the-budget)), so the description never points at a section that wasn't appended. With `save_tool_results_as_artifacts=False` the description drops "and every tool's result", and with `include_artifact_tools=False` it drops the `load_artifact` clause. The last sentence follows `timeout_seconds` and is left out when it's `None`.

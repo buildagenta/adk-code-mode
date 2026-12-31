@@ -5,8 +5,8 @@
 
 The host runs a block that needs approval once with every call held, and each answers
 with a ``Placeholder``. Code can print one, or take a key or attribute of one to print,
-but passing one to a call or using one in a condition or loop raises
-``PlaceholderError``. The block then fails, so a block only asks for approval when none
+but passing one to a call, checking its value or type, or using one in a condition or loop
+raises ``PlaceholderError``. The block then fails, so a block only asks for approval when none
 of its calls or branches depends on another call's result.
 
 Python doesn't ask an object about some checks, like ``is None``, ``type`` and ``match``,
@@ -31,9 +31,9 @@ def rule_message(label: str) -> str:
     """Explain the rule a block broke by using ``label``."""
     return (
         f"{label} isn't available: its call hasn't run, because its block needs the person's "
-        "approval first. Code can print this, but can't pass it to another call or use it in "
-        "a condition or loop. Make the call in one execute_code block, then use its result in "
-        "the next."
+        "approval first. Code can print this, but can't pass it to another call, check its value "
+        "or type, or use it in a condition or loop. Make the call in one execute_code block, then "
+        "use its result in the next."
     )
 
 

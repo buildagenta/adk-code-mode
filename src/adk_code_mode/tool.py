@@ -161,7 +161,10 @@ _DESCRIPTION_APPROVALS = (
     "its value or type, or using it in a condition or loop fails the block. Get what you "
     "need in one block, then make the calls that need approval in the next. The person "
     "approves or rejects the whole block: it runs as they approved it, or none of its calls "
-    "run. In any other block, calls run straight away and can use each other's results."
+    'run. Don\'t base a decision on a result\'s text, e.g. `f"{result}".startswith("[")`: the '
+    "code can then make a call the person didn't see, and the block stops there, after the "
+    "calls before it have run. The output lists what ran, so don't run those calls again. In "
+    "any other block, calls run straight away and can use each other's results."
 )
 
 

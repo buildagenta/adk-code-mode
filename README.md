@@ -357,7 +357,10 @@ When a block uses one, none of its calls run until the person answers, so code c
 print a call's result, but passing it to another call, checking its value or type,
 or using it in a condition or loop fails the block. Get what you need in one block,
 then make the calls that need approval in the next. The person approves or rejects
-the whole block: it runs as they approved it, or none of its calls run. In any other
+the whole block: it runs as they approved it, or none of its calls run. Don't base a
+decision on a result's text, e.g. `f"{result}".startswith("[")`: the code can then
+make a call the person didn't see, and the block stops there, after the calls before
+it have run. The output lists what ran, so don't run those calls again. In any other
 block, calls run straight away and can use each other's results. Each call can run
 for up to 60s.
 ~~~
